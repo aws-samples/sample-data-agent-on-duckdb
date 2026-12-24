@@ -14,14 +14,16 @@ Two-stage mapping keeps identity churn out of policy management:
 
     policies   the policy table, validation, role resolution, active principal
     hardening  rules for EVERY principal (DML behind a CTE, host-reaching
-               functions, non-s3:// paths) — each closed a verified bypass
+               functions, non-s3:// paths, blanks only the engine sees)
     rewrite    RLS/CLS rewrite for restricted principals, fail-closed
 
 Fail-closed: for restricted principals, SQL that cannot be parsed is
 rejected, statement shapes sqlglot cannot model are rejected, raw file access
-is rejected, no local name may reuse a governed table's name, and every
-reference to a governed logical table — through ANY catalog access method —
-gets the policy applied. A principal without a policy is the deny-all role.
+is rejected, no local name may reuse the name of any durable relation a bare name
+can reach (governed, unlisted or internal), and every reference to a governed logical
+table — through ANY catalog access method — gets the policy applied. The
+engine's own parser must read the same references as the rewrite did, or the
+statement is refused. A principal without a policy is the deny-all role.
 
 Tests that monkeypatch the policy table patch `governance.policies`, the
 module the functions read from; the names below are re-exports.
@@ -43,7 +45,14 @@ from .policies import (
     visible_sources,
     visible_tables,
 )
-from .rewrite import apply_governance, describe_applied, set_schema_prober, set_session_lister
+from .rewrite import (
+    apply_governance,
+    describe_applied,
+    set_reference_parser,
+    set_relation_lister,
+    set_schema_prober,
+    set_session_lister,
+)
 
 __all__ = [
     "DEFAULT_ROLE",
@@ -59,6 +68,8 @@ __all__ = [
     "is_denied_all",
     "resolve_role",
     "set_active_role",
+    "set_reference_parser",
+    "set_relation_lister",
     "set_schema_prober",
     "set_session_lister",
     "source_allowed",

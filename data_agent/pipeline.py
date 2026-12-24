@@ -23,7 +23,7 @@ from typing import Protocol
 
 from data_agent import audit, governance
 from data_agent.compute import engine, gate
-from data_agent.context import cost, results
+from data_agent.context import cost, datamap, results
 
 # CLS is schema-aware: governance asks the engine which columns a relation
 # exposes (DESCRIBE, cached per reference). Wired here — the point where the
@@ -32,7 +32,14 @@ governance.set_schema_prober(engine.probe_columns)
 # Table-level deny-by-default needs to know which temp objects the
 # session created, so a principal can read its own working sets while a
 # mounted-but-unlisted table stays refused. Same wiring point, same reason.
-governance.set_session_lister(engine.session_objects)
+# The data map's own index is a temp table too, but the framework's: it names
+# every table and column, so it counts as mounted, not as the principal's.
+_FRAMEWORK_TABLES = {datamap.INDEX_TABLE}
+governance.set_session_lister(lambda: engine.session_objects() - _FRAMEWORK_TABLES)
+# …and which durable relations exist, so no local name can reuse one.
+governance.set_relation_lister(lambda: engine.mounted_relations() | _FRAMEWORK_TABLES)
+# The engine's own parser has the last word on what a rewritten statement reads.
+governance.set_reference_parser(gate.references)
 # Per-statement evidence (bytes read, HTTP request count) comes from the
 # engine's own instrumentation; results.py takes the connection as an argument,
 # so the hooks are wired here like the prober above.

@@ -20,7 +20,7 @@
 
 ## Executive Summary
 
-Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations agent with an in-process DuckDB engine on Amazon Bedrock AgentCore. Four S3 table-access methods (raw Parquet, S3 Tables Iceberg REST, Glue federated Iceberg REST, DuckLake) behind one engine; an identity-aware row/column-level authorization layer implemented as an engine-neutral sqlglot rewrite in front of the embedded engine, TOTAL AT THE TABLE LEVEL by construction (a restricted principal may reference only tables its policy names, session temp objects it created, or names local to the statement). Two plug-in scenarios: on-chain fund-flow investigation and enterprise cloud-ops (the account's own CUR 2.0 / CloudTrail / CloudWatch Logs exports). Inbound authentication via Amazon Cognito wired to the AgentCore managed JWT authorizer (allowedAudience validation of ID tokens carrying custom:tenant/custom:role); a streaming SSE entrypoint that binds the session to its principal and emits the per-statement gate->govern->cost->execute trace; and a Streamlit chat UI. Educational reference implementation with an explicit not-for-production disclaimer; customers deploy it into their own AWS accounts. Demo data is the public aws-public-blockchain Ethereum dataset, a real public OFAC sanctioned-address list, a small SYNTHETIC exchange deposit-label table, and the deployer's own cloud telemetry.
+Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations agent with an in-process DuckDB engine on Amazon Bedrock AgentCore. Four S3 table-access methods (raw Parquet, S3 Tables Iceberg REST, Glue federated Iceberg REST, DuckLake) behind one engine; an identity-aware row/column-level authorization layer implemented as an engine-neutral sqlglot rewrite in front of the embedded engine, TOTAL AT THE TABLE LEVEL by construction (a restricted principal may reference only tables its policy names, session temp objects it created, or the statement's own CTEs). Two plug-in scenarios: on-chain fund-flow investigation and enterprise cloud-ops (the account's own CUR 2.0 / CloudTrail / CloudWatch Logs exports). Inbound authentication via Amazon Cognito wired to the AgentCore managed JWT authorizer (allowedAudience validation of ID tokens carrying custom:tenant/custom:role); a streaming SSE entrypoint that binds the session to its principal and emits the per-statement gate->govern->cost->execute trace; and a Streamlit chat UI. Educational reference implementation with an explicit not-for-production disclaimer; customers deploy it into their own AWS accounts. Demo data is the public aws-public-blockchain Ethereum dataset, a real public OFAC sanctioned-address list, a small SYNTHETIC exchange deposit-label table, and the deployer's own cloud telemetry.
 
 ### Key Statistics
 
@@ -33,7 +33,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 ## Business Context
 
-**Description**: Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations agent with an in-process DuckDB engine on Amazon Bedrock AgentCore. Four S3 table-access methods (raw Parquet, S3 Tables Iceberg REST, Glue federated Iceberg REST, DuckLake) behind one engine; an identity-aware row/column-level authorization layer implemented as an engine-neutral sqlglot rewrite in front of the embedded engine, TOTAL AT THE TABLE LEVEL by construction (a restricted principal may reference only tables its policy names, session temp objects it created, or names local to the statement). Two plug-in scenarios: on-chain fund-flow investigation and enterprise cloud-ops (the account's own CUR 2.0 / CloudTrail / CloudWatch Logs exports). Inbound authentication via Amazon Cognito wired to the AgentCore managed JWT authorizer (allowedAudience validation of ID tokens carrying custom:tenant/custom:role); a streaming SSE entrypoint that binds the session to its principal and emits the per-statement gate->govern->cost->execute trace; and a Streamlit chat UI. Educational reference implementation with an explicit not-for-production disclaimer; customers deploy it into their own AWS accounts. Demo data is the public aws-public-blockchain Ethereum dataset, a real public OFAC sanctioned-address list, a small SYNTHETIC exchange deposit-label table, and the deployer's own cloud telemetry.
+**Description**: Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations agent with an in-process DuckDB engine on Amazon Bedrock AgentCore. Four S3 table-access methods (raw Parquet, S3 Tables Iceberg REST, Glue federated Iceberg REST, DuckLake) behind one engine; an identity-aware row/column-level authorization layer implemented as an engine-neutral sqlglot rewrite in front of the embedded engine, TOTAL AT THE TABLE LEVEL by construction (a restricted principal may reference only tables its policy names, session temp objects it created, or the statement's own CTEs). Two plug-in scenarios: on-chain fund-flow investigation and enterprise cloud-ops (the account's own CUR 2.0 / CloudTrail / CloudWatch Logs exports). Inbound authentication via Amazon Cognito wired to the AgentCore managed JWT authorizer (allowedAudience validation of ID tokens carrying custom:tenant/custom:role); a streaming SSE entrypoint that binds the session to its principal and emits the per-statement gate->govern->cost->execute trace; and a Streamlit chat UI. Educational reference implementation with an explicit not-for-production disclaimer; customers deploy it into their own AWS accounts. Demo data is the public aws-public-blockchain Ethereum dataset, a real public OFAC sanctioned-address list, a small SYNTHETIC exchange deposit-label table, and the deployer's own cloud telemetry.
 
 ### Business Features
 
@@ -64,7 +64,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **User Domain**: Financial
 - **Licensing / Ownership**: Open source
 - **Modern Paradigms**: Agentic AI, Cloud-native
-- **Description**: Python 3.11-3.13 on Amazon Bedrock AgentCore Runtime (one microVM per session). Five layers in request order: Scheduling (data_agent/scheduling: claims->role, session binding, SSE), Context (data_agent/context: L0/L1 role-filtered data map, partition-filter cost gate, result shaping, history compression), Governance (data_agent/governance: policies + hardening + sqlglot rewrite, AUTHORIZATION ONLY, fail-closed, table-level deny-by-default), Compute (in-process DuckDB), Storage (S3 durable data). One statement pipeline (Gate->Govern->Cost->Execute) audits once per statement and fails closed on any exception. CI gates: ruff, 303 offline unit tests incl. adversarial authz regressions, bandit, semgrep, detect-secrets.
+- **Description**: Python 3.11-3.13 on Amazon Bedrock AgentCore Runtime (one microVM per session). Five layers in request order: Scheduling (data_agent/scheduling: claims->role, session binding, SSE), Context (data_agent/context: L0/L1 role-filtered data map, partition-filter cost gate, result shaping, history compression), Governance (data_agent/governance: policies + hardening + sqlglot rewrite, AUTHORIZATION ONLY, fail-closed, table-level deny-by-default), Compute (in-process DuckDB), Storage (S3 durable data). One statement pipeline (Gate->Govern->Cost->Execute) audits once per statement and fails closed on any exception. CI gates: ruff, 1071 offline unit tests incl. adversarial authz regressions, bandit, semgrep, detect-secrets.
 
 ### Data Asset Profiles
 
@@ -88,8 +88,8 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 ### Non-Functional Requirements
 
-- **Fail-Safe Behaviour**: Revert to safe state — The governance layer fails closed: a restricted principal never observes rows, columns, or TABLES outside its policy via any of the four access paths. Unparseable SQL, opaque statement shapes, unknown principals (deny-all floor), explicit denied-column selection, a mounted-but-unlisted table, and any exception in the rewrite path result in rejection. Verified by 303 offline tests + a 19-check re-validation on the real code paths (the table-level deny-by-default release).
-- **User Error Protection**: Strong — Agent-generated SQL (possibly adversarial via prompt injection) must not write persistently, exfiltrate (COPY TO), attach foreign databases, smuggle a second statement, reach raw file functions as a restricted principal, overwrite a framework result table (reserved-name check on the parsed tree), or degrade the cost gate to a whole-prefix scan (wide/unsatisfiable literal ranges are refused).
+- **Fail-Safe Behaviour**: Revert to safe state — The governance layer fails closed: a restricted principal never observes rows, columns, or TABLES outside its policy via any of the four access paths. Unparseable SQL, opaque statement shapes, unknown principals (deny-all floor), explicit denied-column selection, a mounted-but-unlisted table, and any exception in the rewrite path result in rejection. Catalog metadata is out of scope: names, columns and view definitions of unlisted tables can be listed (SHOW ALL TABLES, catalog macros), never their rows. Verified by 1071 offline tests + a 19-check re-validation on the real code paths (the table-level deny-by-default release).
+- **User Error Protection**: Strong — Agent-generated SQL (possibly adversarial via prompt injection) must not write persistently, exfiltrate (COPY TO), attach foreign databases, smuggle a second statement, reach raw file functions as a restricted principal, overwrite a framework result table (reserved-name check on the parsed tree), or degrade the cost gate to a whole-prefix scan (wide/unsatisfiable literal ranges on a view referenced by its bare name are refused).
 
 ## System Architecture
 
@@ -103,7 +103,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 | C004 | Scheduling / identity + session binding | Security | Other | Extracts claims in trust order (verified JWT claims -> User-Id header -> payload identity -> deny-all default), resolves role, and BINDS the session to its owner (JWT sub, else tenant:role): on an owner change it resets the engine, result store, data map, L0 injection, audit counters and conversation history before running (T003 fix). Emits typed SSE envelopes. |
 | C005 | Strands Agent + Bedrock Claude | Compute | AWS | LLM writes SQL from natural-language questions; reads tool results; emits streaming events. Its SQL output is untrusted input to the pipeline; the prompt states that row content is data, not instructions. |
 | C006 | Statement pipeline: Gate -> Govern -> Cost -> Execute | Security | Other | One ordered path for every statement. Gate: single-statement + read-only allowlist + reserved-name check (on the parsed tree). Govern: authorization rewrite (fails closed on ANY exception). Cost: partition-filter gate + path expansion. Execute: under the connection lock. The driver audits exactly once per statement, even on an unexpected exception. |
-| C007 | Governance rewrite (authorization) | Security | Other | AuthZ layer: principal->role->policy (unknown role -> tenant's most-restricted; no policy -> deny-all). sqlglot AST rewrite: RLS predicates, schema-aware CLS EXCLUDE, denied-column rejection, raw-path AST-shape allowlist, no local name may shadow a governed table, statement-root allowlist, and TABLE-LEVEL DENY-BY-DEFAULT (a restricted principal may reference only tables its policy names, session temp objects, or local names). Fail-closed. |
+| C007 | Governance rewrite (authorization) | Security | Other | AuthZ layer: principal->role->policy (unknown role -> tenant's most-restricted; no policy -> deny-all). sqlglot AST rewrite: RLS predicates, schema-aware CLS EXCLUDE, denied-column rejection, raw-path AST-shape allowlist, no local name may reuse any mounted relation's name, statement-root allowlist, and TABLE-LEVEL DENY-BY-DEFAULT (a restricted principal may reference only tables its policy names, session temp objects, or the statement's own CTEs). Fail-closed. |
 | C008 | DuckDB engine (in-process) | Analytics | Other | In-memory embedded OLAP engine; dies with the session; READ_ONLY catalog attaches; resource envelope via memory_limit + spill. Executes only gated+governed single statements under conn_lock serialization. Exposes session_objects() so governance can permit a principal's own temp tables. |
 | C009 | CloudWatch Logs | Other | AWS | Runtime logs incl. one EMF audit line per statement (principal, SQL, governance/cost decision, outcome). An optional export of this log group can be mounted as the cw_logs table — readable only by the unrestricted operator role. |
 
@@ -356,7 +356,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 - **Type**: Process
 - **Controls**: single-statement rule via duckdb.extract_statements, read-only statement allowlist + reserved-name check on the parsed tree, governance rewrite: RLS guarded subqueries, schema-aware CLS EXCLUDE, denied-column rejection, raw-path AST-shape allowlist, statement-root allowlist, local-name shadow refusal, TABLE-LEVEL DENY-BY-DEFAULT, cost gate: partition filter + bounded path expansion, fail-closed on any rewrite exception; every statement audited once, prompt rule: row content is data, not instructions
-- **Description**: The prompt goes to the model and the model's SQL comes back (attacker-influenceable via prompt injection AND data-borne content). THE central boundary of this model. All controls covered by 303 offline tests + a 19-check re-validation on the real code paths.
+- **Description**: The prompt goes to the model and the model's SQL comes back (attacker-influenceable via prompt injection AND data-borne content). THE central boundary of this model. All controls covered by 1071 offline tests; the table-level deny also by a 19-check re-validation on the real code paths.
 
 #### Agent -> customer data plane
 
@@ -394,17 +394,17 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 #### T1: Authenticated restricted analyst (any persona that is not deny-all)
 
-**Statement**: A Authenticated restricted analyst (any persona that is not deny-all) A policy that governs at least one table, plus any OTHER table mounted by an enabled scenario that this policy does not name. Both shipped scenarios mounted together is the default configuration. can asks an ordinary question that reaches a mounted table the policy never mentions; the rewrite guarded only NAMED tables, so an unlisted one had no guard., which leads to the full contents of that table are returned. Was reproduced against the shipped defaults: ops:secops read cex_deposit_labels incl. subject_identity; ops:finops read CloudTrail source IPs; a junior
+**Statement**: A Authenticated restricted analyst (any persona that is not deny-all) A policy that governs at least one table, plus any OTHER table mounted by an enabled scenario that this policy does not name. Both shipped scenarios mounted together is the default configuration. can asks an ordinary question that reaches a mounted table the policy never mentions; a rewrite that guards only NAMED tables leaves an unlisted one without a guard., which leads to the full contents of that table are returned, for example cex_deposit_labels incl. subject_identity to ops:secops, or CloudTrail source IPs to ops:finops.
 
 - **Prerequisites**: A policy that governs at least one table, plus any OTHER table mounted by an enabled scenario that this policy does not name. Both shipped scenarios mounted together is the default configuration.
-- **Action**: asks an ordinary question that reaches a mounted table the policy never mentions; the rewrite guarded only NAMED tables, so an unlisted one had no guard.
-- **Impact**: the full contents of that table are returned. Was reproduced against the shipped defaults: ops:secops read cex_deposit_labels incl. subject_identity; ops:finops read CloudTrail source IPs; a junior
+- **Action**: asks an ordinary question that reaches a mounted table the policy never mentions; a rewrite that guards only NAMED tables leaves an unlisted one without a guard.
+- **Impact**: the full contents of that table are returned, for example cex_deposit_labels incl. subject_identity to ops:secops, or CloudTrail source IPs to ops:finops.
 - **Impacted Assets**: A001, A004
 - **Tags**: governance-completeness, table-level-default-allow, fixed
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: Table-level deny-by-default refuses any mounted-but-unlisted table for restricted principals across all four access paths; personas list their readable tables; L0/search are role-filtered. Verified live (verify3) and by 303 offline tests. Residual: a semantically over-broad policy an operator authors is T011.
+- **Residual Risk Rationale**: Table-level deny-by-default refuses any mounted-but-unlisted table for restricted principals across all four access paths, including when the statement gives a CTE, temp object or alias that table's name; personas list their readable tables; L0/search are role-filtered. Covered by offline tests, the same-name cases by 138 matrix cells; the table-level deny itself was also checked live in an earlier release. Catalog metadata is out of scope: names, columns and view definitions of unlisted tables can be listed (SHOW ALL TABLES, catalog macros), never their rows. Residual: a semantically over-broad policy an operator authors is T011.
 - **Assessment State**: Current
 
 #### T2: Authenticated restricted analyst with any ops persona
@@ -449,7 +449,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: Wide (>cap) and unsatisfiable literal ranges are refused before the engine; non-literal predicates still pass to engine pruning. Worst case is read-only and bounded; verified by unit tests + verify3.
+- **Residual Risk Rationale**: Wide (>cap) and unsatisfiable literal ranges on a view referenced by its bare name are refused before the engine; a qualified main.<view> is not gated, so a whole-prefix scan stays possible there; non-literal predicates still pass to engine pruning. Every scan is read-only and runs inside the engine's memory limit; verified by unit tests and a live re-check.
 - **Assessment State**: Current
 
 #### T5: Authenticated analyst via the model, or data-borne prompt injection
@@ -569,22 +569,22 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: AST rewrite guards every governed-table reference through raw/s3t/glue/dl; denied-column selection is a clean rejection. Residual bounded by fail-closed parsing and a read-only worst case.
+- **Residual Risk Rationale**: AST rewrite guards every governed-table reference through raw/s3t/glue/dl, joined tables included wherever the joins hang; denied-column selection is a clean rejection; a CTE, temp object or alias can neither unguard a governed table nor make an unlisted one look local; the engine's own parse of the rewritten statement must list exactly the references the rewrite decided on. Residual bounded by fail-closed parsing and a read-only worst case.
 - **Assessment State**: Current
 
 #### T13: Authenticated restricted analyst steering the model
 
-**Statement**: A Authenticated restricted analyst steering the model Knowledge that an embedded engine executes generated SQL. can names a CTE, temp table/view or alias after a governed table so the base-table reference looks local and the rewrite skips it., which leads to the real governed table is read unguarded (RLS and CLS both bypassed); reproduced before the fix as a junior reading three exchanges' KYC PII.
+**Statement**: A Authenticated restricted analyst steering the model Knowledge that an embedded engine executes generated SQL. can names a CTE, temp table/view or alias after a governed table so the base-table reference looks local and the rewrite skips it., which leads to the real governed table is read unguarded (RLS and CLS both bypassed), for example a junior reading three exchanges' KYC PII.
 
 - **Prerequisites**: Knowledge that an embedded engine executes generated SQL.
 - **Action**: names a CTE, temp table/view or alias after a governed table so the base-table reference looks local and the rewrite skips it.
-- **Impact**: the real governed table is read unguarded (RLS and CLS both bypassed); reproduced before the fix as a junior reading three exchanges' KYC PII.
+- **Impact**: the real governed table is read unguarded (RLS and CLS both bypassed), for example a junior reading three exchanges' KYC PII.
 - **Impacted Assets**: A001
 - **Tags**: local-name-shadow, resolved
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: A local name reusing a governed table's name is refused (nine adversarial shapes), so a governed name always denotes the governed table.
+- **Residual Risk Rationale**: A local name reusing the name of any durable relation a bare name can reach is refused — governed, unlisted or internal — and a qualified reference is never treated as local, so a table's name always denotes that table. Covered by 22 adversarial shapes and 138 matrix cells.
 - **Assessment State**: Current
 
 #### T14: Authenticated restricted analyst steering the model
@@ -824,7 +824,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Possible
-- **Residual Risk Rationale**: Landing is defensive by construction: column names are sanitized to bare identifiers, every value is a bound parameter (verified: a key of `addr; DROP TABLE t --` becomes `addr__DROP_TABLE_t___` and the target table survives), row count is capped (`GATEWAY_MAX_TOOL_ROWS`), the result is an owner-bound handle under the same LRU as any result, and every text cell is marked `data:«…»` with the result string naming the tool as untrusted evidence. The tool surface of each source is fixed and parameterized — the Redshift target does NOT accept free SQL, deliberately, so a service credential cannot become an ungoverned query channel. A source that cannot filter per user is marked `degraded=2lo` in the audit line and filtered on `_r_<n>`. Residual: the CONTENT of a source's rows is trusted as evidence in the narrative (same structural limit as T9), and a 2LO source's service credential still sees its own full data set.
+- **Residual Risk Rationale**: Landing is defensive by construction: column names are sanitized to bare identifiers, every value is a bound parameter (verified: a key of `addr; DROP TABLE t --` becomes `addr__DROP_TABLE_t___` and the target table survives), row count is capped (`GATEWAY_MAX_TOOL_ROWS`), the result is an owner-bound handle under the same LRU as any result, and every text cell is marked `data:«…»` with the result string naming the tool as untrusted evidence. The tool surface of each source is fixed and parameterized — the Redshift target does NOT accept free SQL, deliberately, so a service credential cannot become an ungoverned query channel. A source that cannot filter per user is marked `degraded=2lo` in the audit line when `GATEWAY_DEGRADED_TOOLS` names it; its rows are not filtered again, so it may only serve data every allowed role may see. Residual: the CONTENT of a source's rows is trusted as evidence in the narrative (same structural limit as T9), and a 2LO source's service credential still sees its own full data set.
 
 #### T30: The agent process as a credential holder for non-lake sources
 
@@ -858,7 +858,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 ### Resolved Mitigations
 
-#### M1: Table-level deny-by-default: a restricted principal may reference only tables its policy names, session temp objects it created, or names local to the statement; the L0 map and search_schema are filtered to the role and denied column NAMES are hidden.
+#### M1: Table-level deny-by-default: a restricted principal may reference only tables its policy names, session temp objects it created, or the statement's own CTEs; the L0 map and search_schema are filtered to the role and denied column NAMES are hidden.
 
 **Addresses Threats**: T1, T2, T11
 
@@ -870,7 +870,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 **Addresses Threats**: T3
 
-#### M4: Cost gate rejects a literal partition range that exceeds the expansion cap or is unsatisfiable, instead of recording the filter satisfied and degrading to a whole-prefix scan. Non-literal/one-sided predicates still pass to engine pruning.
+#### M4: Cost gate rejects a literal partition range that exceeds the expansion cap or is unsatisfiable, on a view referenced by its bare name, instead of recording the filter satisfied and degrading to a whole-prefix scan. Non-literal/one-sided predicates still pass to engine pruning.
 
 **Addresses Threats**: T4
 
@@ -894,11 +894,11 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 **Addresses Threats**: T9
 
-#### M10: Identity-aware RLS/CLS rewrite on the parsed AST: every reference to a governed table via raw view, s3t.*, glue.* or dl.* is replaced by a guarded subquery (RLS predicate + schema-aware CLS EXCLUDE); explicit selection of a denied column is a clean rejection.
+#### M10: Identity-aware RLS/CLS rewrite on the parsed AST: every reference to a governed table via raw view, s3t.*, glue.* or dl.* is replaced by a guarded subquery (RLS predicate + schema-aware CLS EXCLUDE); explicit selection of a denied column is a clean rejection; before execution DuckDB's own parser must report exactly the relations the rewrite decided on, and no table function beyond range, generate_series and unnest.
 
 **Addresses Threats**: T12
 
-#### M11: No local name (CTE, CTAS/temp target, derived-table or table alias) may reuse a governed table's name; the collision is refused rather than exempted, making the guard total.
+#### M11: No local name (CTE, CTAS/temp target, derived-table or table alias) may reuse the name of any durable relation a bare name can reach, whether or not the role's policy lists it; the collision is refused rather than exempted, a qualified reference is never local, and an unverifiable name is refused, making the guard total.
 
 **Addresses Threats**: T13
 

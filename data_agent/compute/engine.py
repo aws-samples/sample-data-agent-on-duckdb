@@ -35,6 +35,8 @@ EXTENSION_DIR = os.environ.get("DUCKDB_EXTENSION_DIR", "")
 CORE_EXTENSIONS = ("httpfs", "aws")
 
 _conn: duckdb.DuckDBPyConnection | None = None
+# what a bare name can reach outside the temp schema, listed once per connection
+_durable: tuple[duckdb.DuckDBPyConnection, frozenset[str]] | None = None
 # lenient-scenario views that could not be mounted at init (name → first error line)
 VIEW_ERRORS: dict[str, str] = {}
 # The model may issue several run_sql calls in ONE response; Strands executes
@@ -48,13 +50,14 @@ conn_lock = threading.Lock()
 
 def get_conn() -> duckdb.DuckDBPyConnection:
     """One in-process DuckDB per agent instance, lazily initialized."""
-    global _conn
+    global _conn, _durable
     if _conn is None:
         t0 = time.perf_counter()
         c = duckdb.connect()  # in-memory; nothing persisted
         _configure(c)
         _s3_secrets(c)
         _mount_scenarios(c)
+        _durable = (c, _durable_names(c))  # before the legs: listing those is remote
         legs.attach(c)
         _conn = c
         # one line per cold start, on stdout → CloudWatch: the evidence that
@@ -98,6 +101,9 @@ def _configure(c: duckdb.DuckDBPyConnection) -> None:
     # No cold-start download from the extension repository (threat model T010): the
     # image ships the extensions; a missing one is a build error, not a fetch.
     c.execute("SET autoinstall_known_extensions=false")
+    # A name that matches no relation must be an error, not a lookup of a Python
+    # variable in the calling frame (DuckDB's default for the Python client).
+    c.execute("SET python_enable_replacements=false")
     c.execute(  # nosemgrep: sqlalchemy-execute-raw-query -- env config
         f"SET memory_limit='{MEMORY_LIMIT}'"
     )
@@ -340,22 +346,59 @@ def session_objects() -> set[str]:
     governed into (the temp table is built from the GOVERNED statement), so
     reading them cannot widen access. Only TEMPORARY objects qualify — the
     mounted scenario views are durable and are governed by the policy, never
-    exempted here. Runs outside the pipeline lock, so it takes conn_lock."""
+    exempted here. DuckDB also flags its own catalog views as temporary
+    (`duckdb_views`, `duckdb_columns`, `sqlite_master`, …: every table's name,
+    columns and definition), hence NOT internal: the principal did not create
+    those. Runs outside the pipeline lock, so it takes conn_lock."""
     with conn_lock:
         rows = (
             get_conn()
             .execute(
-                "SELECT table_name FROM duckdb_tables() WHERE temporary "
-                "UNION ALL SELECT view_name FROM duckdb_views() WHERE temporary"
+                "SELECT table_name FROM duckdb_tables() WHERE temporary AND NOT internal "
+                "UNION ALL SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal"
             )
             .fetchall()
         )
         return {r[0] for r in rows}
 
 
+def _durable_names(c: duckdb.DuckDBPyConnection) -> frozenset[str]:
+    # `main` and `pg_catalog` are the schemas on the search path of a bare name
+    return frozenset(
+        r[0].lower()
+        for r in c.execute(
+            "SELECT table_name FROM duckdb_tables() "
+            "WHERE (NOT temporary OR internal) AND schema_name IN ('main', 'pg_catalog') "
+            "UNION ALL SELECT view_name FROM duckdb_views() "
+            "WHERE (NOT temporary OR internal) AND schema_name IN ('main', 'pg_catalog')"
+        ).fetchall()
+    )
+
+
+def mounted_relations() -> frozenset[str]:
+    """Every durable relation a BARE name can reach: the mounted scenario views
+    and DuckDB's own catalog views (`duckdb_views`, `sqlite_master`, `pg_class`,
+    … — they list every table, column and view definition).
+
+    The counterpart of `session_objects()`: governance refuses a local name
+    that equals one of these (rewrite.py), so a bare name that is a CTE can
+    never resolve to a relation instead. Listed at init BEFORE the catalog legs
+    attach, for two reasons: enumerating an Iceberg REST catalog is a network
+    call per statement (~0.5 s measured), and a leg's tables are reachable only
+    through a qualified name, which no local name ever exempts. The same goes
+    for `information_schema` (`columns`, `tables`: ordinary CTE names) and the
+    search index's own schema. The set cannot go stale: the gate admits TEMP
+    objects only, so nothing a bare name reaches is created after init."""
+    with conn_lock:
+        conn = get_conn()
+        if _durable is not None and _durable[0] is conn:
+            return _durable[1]
+        return _durable_names(conn)  # an injected connection (tests, the matrix)
+
+
 def reset() -> None:
     """Forget the connection (tests, the eval runner): the next get_conn()
     starts a fresh engine with no temp tables."""
-    global _conn
-    _conn = None
+    global _conn, _durable
+    _conn = _durable = None
     VIEW_ERRORS.clear()

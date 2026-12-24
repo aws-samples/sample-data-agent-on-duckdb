@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from sqlglot import exp, parse_one
 
+from data_agent.storage import registry
+
 from . import hardening, policies
 
 # Raw file access must be rejected for restricted principals, otherwise a path
@@ -33,6 +35,8 @@ from . import hardening, policies
 #   GenerateSeries — range() / generate_series(), arithmetic only
 # (`FROM unnest([...])` needs no entry: it produces no exp.Table node at all.)
 _TABLE_FUNC_ALLOWED = ("GenerateSeries",)
+# the same functions by the names the engine's own parser reports
+_ENGINE_FUNC_ALLOWED = frozenset({"range", "generate_series", "unnest"})
 
 # Statement shapes the rewrite can reason about. Same posture as the table
 # function check — an allowlist on the AST, because the failure mode of a
@@ -74,8 +78,8 @@ def set_schema_prober(fn) -> None:
 
 
 # Table-level deny-by-default: a restricted principal may reference a
-# table only if its policy names it, it is local to the statement (CTE / CTAS
-# target / alias), or it is a session temp object the principal created. The
+# table only if its policy names it, it is a CTE of the statement (named bare),
+# or it is a session temp object the principal created. The
 # session-object lister is registered by the pipeline (compute.engine), so
 # this module still imports nothing from compute. No lister → fail closed:
 # the empty set means a bare temp read is refused rather than allowed.
@@ -95,6 +99,85 @@ def _session_objects() -> frozenset[str]:
         return frozenset(n.lower() for n in _session_lister())
     except Exception:  # noqa: BLE001 — listing failed → no exemptions (fail closed)
         return frozenset()
+
+
+# Local names against everything mounted: which relations exist is the
+# engine's knowledge, wired like the two above. No lister, or a listing that
+# failed → the statement that introduces a name is refused (fail closed).
+_relation_lister = None
+
+
+def set_relation_lister(fn) -> None:
+    """Register `fn() -> set[str]` returning every durable relation name a bare
+    reference can reach (mounted views and the engine's own catalog views)."""
+    global _relation_lister
+    _relation_lister = fn
+
+
+def _relation_names() -> frozenset[str]:
+    """Every name a local name must not reuse: the tables of every scenario
+    (mounted or not) and of every role's policy — known without the engine, and
+    independent of what the active session policy dropped — plus what the
+    engine holds. Raises ValueError when the engine cannot say."""
+    known = {*registry.cards(), *registry.view_defs(), *registry.partitioned_sources()}
+    for policy in (*policies.POLICIES.values(), policies.active_policy()):
+        known.update(policy.get("tables") or {})
+    try:
+        known.update(_relation_lister())
+    except Exception as e:  # noqa: BLE001 — unknown relations → no local names (fail closed)
+        raise ValueError(
+            "governance: the statement's local names cannot be verified against the engine's "
+            "tables — the statement is refused"
+        ) from e
+    return frozenset(n.lower() for n in known)
+
+
+# The engine's own reading of a query, compute.gate.references: wired by
+# the pipeline like the listers. No parser → every rewritten statement is refused.
+_reference_parser = None
+
+
+def set_reference_parser(fn) -> None:
+    """Register `fn(query) -> (relation references, table function names)`."""
+    global _reference_parser
+    _reference_parser = fn
+
+
+def _verify_engine_reading(tree: exp.Expression) -> None:
+    """The engine must read exactly the relations the rewrite decided on.
+
+    Every rule above reasons on sqlglot's tree, and DuckDB executes its own
+    reading of the re-printed text. Wherever the two differ, a reference exists
+    that no decision was made about (`LATERAL query_table('t')`, blanks only
+    DuckDB knows). So the last step compares the two readings of the rewritten
+    statement, reference by reference, instead of trusting a list of known
+    differences.
+
+    Counted, not compared as sets: a second, unguarded read of a table that is
+    also read guarded must not hide behind the first. The price is a few forms
+    DuckDB's parser duplicates (`CASE (subquery) WHEN .. WHEN ..`). Scalar
+    functions are not compared: a catalog macro such as pg_get_viewdef() is a
+    plain call in both trees (metadata, docs/design.md "Out of scope")."""
+    query = tree.expression if isinstance(tree, exp.Create) else tree
+    if query is None:
+        return  # CREATE TEMP TABLE x (a INT): no query, nothing is read
+    decided = sorted(
+        (t.catalog.lower(), t.db.lower(), t.name.lower())
+        for t in query.find_all(exp.Table)
+        if isinstance(t.this, exp.Identifier)
+    )
+    try:
+        tables, functions = _reference_parser(query.sql(dialect="duckdb"))
+    except Exception as e:  # noqa: BLE001 — no second reading → no statement (fail closed)
+        raise ValueError(
+            f"governance: what the statement reads cannot be verified, the engine says: {e}"
+        ) from e
+    if sorted(tables) != decided or functions - _ENGINE_FUNC_ALLOWED:
+        raise ValueError(
+            "governance: the engine reads this statement differently from the policy rewrite — "
+            "refused. Write tables as plain FROM / JOIN items; put a subquery used as a CASE "
+            "operand, a function argument or in a named WINDOW into a CTE (the engine repeats it)"
+        )
 
 
 def _columns_of(ref_sql: str) -> frozenset | None:
@@ -135,17 +218,22 @@ def describe_applied(sql: str) -> dict:
 def _guard_subquery(tbl: exp.Table, rule: dict) -> exp.Subquery:
     """Build (SELECT * EXCLUDE(...) FROM <table> WHERE <pred>) AS <alias>.
 
-    Query modifiers hanging off the table node (PIVOT) are moved OUT of the
-    guard onto the returned subquery, so the policy is applied to the base
-    relation and the modifier operates on governed rows — never the reverse.
+    Query modifiers hanging off the table node (PIVOT, and the joins of a
+    FROM-first or parenthesised join) are moved OUT of the guard onto the
+    returned subquery, so the policy is applied to the base relation and the
+    modifier operates on governed rows — never the reverse. The nodes are
+    moved, not copied: a table joined here is guarded when the caller's loop
+    reaches it, in place.
     """
     deny = rule.get("deny_columns") or []
     pred = rule.get("row_filter") or "TRUE"
     alias = tbl.alias or tbl.name
+    modifiers = {k: tbl.args.pop(k) for k in ("joins", "laterals", "pivots") if tbl.args.get(k)}
     # regenerate the original (possibly catalog-qualified) table reference
     ref = tbl.copy()
     ref.set("alias", None)
-    pivots = ref.args.pop("pivots", None)
+    if len(list(ref.find_all(exp.Table))) != 1:  # a guard holds one relation, whatever hangs off it
+        raise ValueError(f"governance: table reference {tbl.name!r} cannot be governed as written")
     ref_sql = ref.sql(dialect="duckdb")
     if deny:
         cols = _columns_of(ref_sql)
@@ -167,21 +255,61 @@ def _guard_subquery(tbl: exp.Table, rule: dict) -> exp.Subquery:
     )
     guard = wrapped.find(exp.Subquery)
     guard.set("alias", exp.TableAlias(this=exp.to_identifier(alias)))
-    if pivots:
-        guard.set("pivots", pivots)
+    for key, nodes in modifiers.items():
+        guard.set(key, nodes)
     return guard
 
 
 def _local_names(tree: exp.Expression) -> set[str]:
     """Every name the statement introduces itself: CTE names, the CREATE
-    target, derived-table aliases, and table aliases that differ from the
-    table's own name."""
-    names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    target, derived-table aliases (subquery, VALUES, unnest, lateral), and
+    table aliases that differ from the table's own name."""
+    names = {d.alias.lower() for d in tree.find_all(exp.DerivedTable) if d.alias}  # CTEs too
     if isinstance(tree, exp.Create):
-        names.add(tree.this.name.lower())
-    names.update(sq.alias.lower() for sq in tree.find_all(exp.Subquery) if sq.alias)
+        target = tree.this.find(exp.Table)  # `x` or `x (col, ...)`
+        names.add(target.name.lower() if target is not None else "")
     names.update(t.alias.lower() for t in tree.find_all(exp.Table) if t.alias and t.alias != t.name)
     return names
+
+
+def _in_temp_catalog(tbl: exp.Table) -> bool:
+    """`temp.x` / `temp.main.x` — the only qualified spelling of a session object."""
+    return (tbl.catalog or tbl.db).lower() == "temp"
+
+
+def _unlisted_references(tree: exp.Expression, governed_tables: dict) -> list[str]:
+    """Base-table references the policy does not name, as written.
+
+    What is NOT one, decided per reference and never by subtracting names:
+      * a table the policy names (guarded below, or readable with `{}`);
+      * the CREATE target itself — that node, not other nodes of the same name;
+      * a BARE name of one of the statement's CTEs (or `recurring.<cte>`, the
+        engine's spelling inside a USING KEY recursion). Any other qualified
+        reference resolves in the catalog past any CTE, and an alias never
+        names a FROM item, so neither is exempt. Which scope the CTE is visible
+        in does not matter: the caller has already refused a CTE named like any
+        relation, so out of scope the bare name resolves to nothing;
+      * a session temp object, bare or through the `temp` catalog."""
+    target = tree.this if isinstance(tree, exp.Create) else None
+    ctes = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
+    rest = []
+    for tbl in tree.find_all(exp.Table):
+        if tbl is target or not isinstance(tbl.this, exp.Identifier):
+            continue  # table functions and paths were handled by the caller
+        name = tbl.name.lower()
+        qualified = tbl.args.get("db") is not None or tbl.args.get("catalog") is not None
+        recurring = tbl.db.lower() == "recurring" and tbl.args.get("catalog") is None
+        if name in governed_tables or (name in ctes and (recurring or not qualified)):
+            continue
+        rest.append((name, qualified and not _in_temp_catalog(tbl), tbl))
+    session = _session_objects() if rest else frozenset()
+    return sorted(
+        {
+            ".".join(p.name for p in tbl.parts).lower()
+            for name, outside_temp, tbl in rest
+            if outside_temp or name not in session
+        }
+    )
 
 
 def apply_governance(sql: str) -> str:
@@ -216,14 +344,14 @@ def apply_governance(sql: str) -> str:
 
     # raw file access bypasses table policies — reject unless allowed
     if not policy.get("allow_raw_paths", False):
-        for tbl in tree.find_all(exp.Table):
+        for tbl in hardening.from_items(tree):
             inner = tbl.this
             if hardening.is_path_ref(tbl):
                 raise ValueError(
                     f"governance: raw file access via path {tbl.name!r} is not permitted "
                     "for this principal — use the governed tables"
                 )
-            if isinstance(inner, exp.Identifier):
+            if isinstance(tbl, exp.Table) and isinstance(inner, exp.Identifier):
                 continue  # a real table/view/CTE reference
             kind = type(inner).__name__
             if kind in _TABLE_FUNC_ALLOWED:
@@ -236,45 +364,48 @@ def apply_governance(sql: str) -> str:
                 "permitted for this principal — use the governed tables"
             )
 
-    # No local name may reuse a governed table's name. The previous design
-    # collected CTE/CTAS names and SKIPPED any table node bearing one — so
+    # No local name may reuse a governed table's name. Collecting CTE/CTAS names
+    # and SKIPPING any table node that bears one is not enough:
     # `WITH cex_deposit_labels AS (SELECT * FROM cex_deposit_labels) SELECT
-    # subject_identity FROM cex_deposit_labels` made the governed name "local",
-    # the inner base-table reference was never guarded, and the denied-column
-    # check was skipped too: a junior read every tenant's PII (also via
+    # subject_identity FROM cex_deposit_labels` makes the governed name "local",
+    # so the inner base-table reference gets no guard and the denied-column
+    # check is skipped too (also via
     # `CREATE TEMP TABLE cex_deposit_labels AS SELECT * FROM cex_deposit_labels`,
-    # where the CTAS target exempted the source on the right-hand side).
+    # where the CTAS target exempts the source on the right-hand side).
     # Scoping the exemption correctly is fragile (recursive CTEs, nested
     # scopes, DuckDB's temp-schema search order); refusing the collision is
     # not. With no collision, every exp.Table node that carries a governed
     # name IS a reference to the governed table, and every one gets guarded.
+    #
+    # The rule covers every durable relation a bare name can reach, not only the
+    # tables this role's policy names: a CTE in some other scope that takes an UNLISTED
+    # table's name must not make the real reference look local to the
+    # deny-by-default check below.
     local = _local_names(tree)
-    clash = sorted(local & set(governed_tables))
+    clash = sorted(local & _relation_names()) if local else []
     if clash:
         raise ValueError(
-            f"governance: local name(s) {clash} shadow governed table(s) — a CTE, temp "
-            "table/view or alias may not reuse a governed table's name; choose another name"
+            f"governance: local name(s) {clash} shadow governed table(s) or another existing "
+            "relation — a CTE, temp table/view or alias may not reuse the name of any table "
+            "or view, whether or not your role may read it; choose another name"
         )
 
     # Table-level deny-by-default: the rewrite only guards tables the
     # policy NAMES, so a mounted-but-unlisted table (another scenario's, or
-    # the runtime's own cw_logs export) would otherwise execute ungoverned —
-    # a restricted principal read the full contents with an ordinary question.
+    # the runtime's own cw_logs export) would otherwise execute ungoverned,
+    # its full contents one ordinary question away.
     # Refuse every base-table reference that the policy does not name, is not
-    # local to the statement, and is not a session temp object the principal
+    # a bare CTE name, and is not a session temp object the principal
     # created. A policy entry with an empty rule ({}) means "readable, no
     # row/column restriction"; it is allowed here and skipped by the guard
     # loop below. Path refs and table functions were already handled above.
-    referenced = {
-        t.name.lower() for t in tree.find_all(exp.Table) if isinstance(t.this, exp.Identifier)
-    }
-    unknown = referenced - set(governed_tables) - local
-    stray = sorted(unknown - _session_objects()) if unknown else []
+    stray = _unlisted_references(tree, governed_tables)
     if stray:
         allowed = sorted(governed_tables) or ["(none)"]
         raise ValueError(
             f"governance: table(s) {stray} are not in the access policy for role "
-            f"'{policies.active_role()}' — this role may query: {allowed}"
+            f"'{policies.active_role()}' — this role may query: {allowed} (name CTEs and session "
+            "temp tables without a catalog or schema prefix)"
         )
 
     # A restricted principal that explicitly names a denied column is a clean
@@ -298,6 +429,7 @@ def apply_governance(sql: str) -> str:
         else:
             tbl.replace(guard)
 
+    _verify_engine_reading(tree)
     return tree.sql(dialect="duckdb")
 
 

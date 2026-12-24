@@ -71,7 +71,8 @@ is asked.
    partition column is rejected before the engine runs; literal partition
    predicates are expanded into explicit per-partition paths so the engine
    never LISTs the whole prefix. The prompt still teaches the discipline; the
-   gate makes it non-negotiable. The gate runs in the same pre-engine pass as
+   gate enforces it for a view referenced by its bare name (a qualified
+   `main.<view>` is not gated). The gate runs in the same pre-engine pass as
    governance but is not an authorization concern.
 5. Errors are returned verbatim to the model — self-repair is a feature, not a
    bug path.
@@ -81,12 +82,18 @@ is asked.
    principals fail closed on unparseable SQL. The engine never sees
    ungoverned SQL for a restricted principal.
 7. **Governance is total, not just correct.** A statement shape the parser
-   cannot model is rejected, a local name may not shadow a governed table,
-   a principal with no matching policy gets the built-in `deny-all` floor,
-   and a restricted principal may reference only the tables its policy names
-   (plus statement-local names and the session temp objects it created).
-   Each rule closes a bypass that was executable against an earlier version
-   of this code (see the coverage rules below).
+   cannot model is rejected; a local name may not reuse the name of ANY
+   durable relation a bare name can reach — governed, unlisted or internal — so a
+   table's name always means that table; a principal with no matching policy gets the
+   built-in `deny-all` floor; and a restricted principal may reference only
+   the tables its policy names, the session temp objects it created (bare or
+   `temp.`) and the statement's own CTEs. Any other qualified name is a
+   catalog lookup and never local. The result is checked against the engine:
+   DuckDB's own parse of the rewritten statement must list exactly the
+   relations the rewrite decided on, or the statement is refused. This is
+   about rows and columns, not catalog metadata (see the coverage rules
+   below). The unrestricted role's SQL is not rewritten; only the universal
+   hardening applies to it.
 8. **Every framework mechanism must depend on the engine being in-process to
    make sense** (the admission test for the context layer). Oversized results
    become temp tables *because* the engine is here; compressed history points
@@ -117,7 +124,7 @@ the agent only authorizes (invariants 6 and 7).
 |---|---|
 | Inbound 1 — UI / CLI → AgentCore Runtime | Cognito ID token → `customJWTAuthorizer` (`allowedAudience`) → verified claims. The Runtime drops custom headers by default, so `Authorization` must be on the `requestHeaderAllowlist` for the agent to read the token it forwards outbound. |
 | Inbound 2 — coding agent / MCP client → AgentCore Runtime (MCP protocol) | The same tools over MCP on a second runtime (same image, `serverProtocol: MCP`) behind the same authorizer. Identity is the verified token and nothing else: no user-id header convention, no payload identity object. Cognito offers no Dynamic Client Registration and the authorizer needs an ID token, so a client is pre-registered and carries a static bearer header (`scripts/claude_code_mcp.sh`, `scripts/mcp_stdio_proxy.py`). |
-| Outbound — a non-lake source via AgentCore Gateway | The agent forwards the caller's own token; the Gateway validates it per request and reaches the source with its own IAM role. A source that can only be reached with a service identity returns what that identity sees, and the rows are marked `degraded` in the audit line and on the handle. |
+| Outbound — a non-lake source via AgentCore Gateway | The agent forwards the caller's own token; the Gateway validates it per request and reaches the source with its own IAM role. A source that can only be reached with a service identity returns what that identity sees, and the audit line is marked `degraded` when the source is named in `GATEWAY_DEGRADED_TOOLS`. |
 
 Why the MCP surface lives on the Runtime and not behind a Gateway: measured
 against the live control plane, an MCP-protocol Gateway cannot pass the
@@ -229,10 +236,9 @@ Details that matter for correctness (each is regression-tested):
 
 **Coverage rules.** Query-rewrite governance fails through gaps in what it
 rewrites, not through wrong rewrites, so the rewrite is kept *total* by
-construction. Each rule below closes a bypass that was proven executable
-against an earlier version of this code, and each has adversarial
-regression tests — the shadow shapes and the opaque statement forms are the
-regression surface for any new governed table.
+construction. Each rule below has adversarial regression tests — the shadow
+shapes, the shapes two parsers can read differently and the opaque statement
+forms are the regression surface for any new governed table.
 
 - **Statement roots are an allowlist** (`SELECT`, set operations,
   subqueries, `CREATE TEMP`, `DESCRIBE`, `SUMMARIZE`, `SHOW`). sqlglot
@@ -243,27 +249,72 @@ regression surface for any new governed table.
   the plan. A denylist's failure mode here is silent; the allowlist's is a
   visible rejection. `DESCRIBE`/`SUMMARIZE` of a governed table emit the
   guard as a subselect, and a `PIVOT` modifier moves onto the guard so it
-  aggregates governed rows.
-- **No local name may shadow a governed table.** A CTE, temp table/view,
-  derived-table alias or table alias that reuses a governed table's name is
-  refused. The alternative — exempting "local" names from the rewrite —
-  let `WITH t AS (SELECT * FROM t) SELECT denied_col FROM t` unguard the
-  real base table for both RLS and CLS. Scoping that exemption correctly
-  across recursive CTEs, nested scopes and the engine's temp-schema search
-  order is fragile; refusing the collision makes the invariant total, and
-  analysts lose nothing (a working set is named `ws`, not after its source).
-  The framework's `_r_` prefix is reserved under the same rule.
+  aggregates governed rows. The joins of a FROM-first or parenthesised join
+  move out of the guard the same way, with their nodes intact, so each joined
+  table gets its own guard; a guard holds exactly one relation.
+- **No local name may reuse the name of a durable relation a bare name can
+  reach.** A
+  CTE, temp table/view, derived-table alias or table alias that takes the name
+  of a mounted table is refused, whether or not the role's policy lists that
+  table: `WITH t AS (SELECT * FROM t) SELECT denied_col FROM t` must not
+  unguard the real table, and a CTE called `cw_logs` must not make a
+  reference to the real `cw_logs` look local. The reserved names are the
+  tables of every scenario (mounted or not) and of every role's policy, plus
+  what the engine itself holds, its catalog views included
+  (`engine.mounted_relations()`); when the engine cannot list them, a
+  statement that introduces a name is refused. CTE scopes are deliberately not
+  resolved — scoping an exemption correctly across recursive CTEs, nested
+  scopes and the engine's temp-schema search order is fragile — and with no
+  collision possible, a bare CTE name used outside its scope names nothing
+  (DuckDB's fallback to a Python variable of that name is switched off,
+  `python_enable_replacements=false`). Analysts lose nothing: a working set is
+  named `ws`, not after its source. The list is taken once at engine init,
+  before the catalog legs attach: listing an Iceberg REST catalog is a remote
+  call. A leg's table, like those of `information_schema`, is reachable only
+  through a qualified name, which is never local, so its name is not
+  reserved. The framework's `_r_` prefix is reserved under the same rule.
 - **Table access is deny-by-default.** The guard loop can only protect
   tables the policy *names*, so a mounted table the policy omitted, another
   scenario's table, or the runtime's own exported audit log would otherwise
-  execute unguarded. A restricted principal may now reference only tables its
-  policy names, names local to the statement, and session temp objects it
-  created (they hold rows it was already governed into). A policy entry of
+  execute unguarded. A restricted principal may reference only tables its
+  policy names, the statement's own CTEs, and session temp objects it
+  created (they hold rows it was already governed into). This is decided per
+  reference, never by subtracting names: only a BARE name can be a CTE, an
+  alias exempts nothing, a CREATE target exempts its own node, and a session
+  object is readable bare or through `temp.` — a temp table never stands in
+  for `memory.main.<same name>`. DuckDB flags its own catalog views
+  (`duckdb_views`, `sqlite_master`, …) as temporary; they and the data map's
+  index are not session objects. A policy entry of
   `{}` means "readable, no row or column restriction", which is how the
   public ledger context tables and the OFAC list are listed for the exchange
   personas. The L0 table map and `search_schema` are filtered the same way,
   and denied column *names* are withheld from discovery, so the model is
   shown exactly what it can query.
+- **The engine has the last word on what a statement reads.** The rewrite
+  reasons on sqlglot's tree while DuckDB executes its own reading of the text,
+  and a list of known differences between two parsers is never complete. So
+  the last step of the rewrite (`_verify_engine_reading`) asks DuckDB's own
+  parser (`compute/gate.references`: `json_serialize_sql` on a private, empty
+  connection, no network) which relations and table functions the rewritten
+  statement reads, and refuses it unless the relations are exactly those the
+  rewrite decided on and the only table functions are `range`,
+  `generate_series` and `unnest`. References are counted, so a second,
+  unguarded read of a table cannot hide behind a guarded one. Two costs, both
+  failing closed. A few valid statements are refused because one of the
+  parsers repeats or drops a subquery — the operand of a multi-branch `CASE`,
+  a named window used twice, `BETWEEN SYMMETRIC`, a few function arguments —
+  and the message says to move the subquery into a CTE. And a syntax error
+  only DuckDB sees is reported by the governance stage, with DuckDB's message
+  in it. After a sqlglot or DuckDB upgrade, run the unit suite before anything
+  else; `requirements.txt` does not pin sqlglot, so pin the version you tested
+  in a build you deploy.
+- **Out of scope: catalog metadata.** The rules above protect rows and
+  columns. Every role with a policy may run `SHOW TABLES` (names) and `SHOW ALL
+  TABLES` (names and columns), unlisted tables included, and scalar catalog macros
+  (`pg_get_viewdef(oid)`, `match_bm25` over the search index) read definitions
+  or index terms without a table reference in either tree. The cost gate runs
+  after governance and is not an access control: it keeps its own CTE
+  exemption and does not ask `main.<view>` for a partition filter.
 - **`deny-all` is the floor.** A principal whose claims match no policy gets
   the built-in deny-all policy and the entrypoint refuses before the model
   is invoked. Pointing the default at a permissive role turns "no
@@ -279,16 +330,20 @@ regression surface for any new governed table.
 - **Universal hardening applies to every principal, the unrestricted role
   included.** The read-only gate classifies on the leading keyword, so
   `WITH x AS (SELECT 1) INSERT INTO t …` / `… DELETE …` read as "with" and
-  the DML root executed; table functions that reach the container
+  the DML root would execute; table functions that reach the container
   filesystem or the secret store (`read_text`, `read_blob`, `glob`,
   `getenv`, `duckdb_secrets`, `which_secret`) are plain "reads" the raw-path
   allowance never meant to include; and DuckDB's replacement scan turns a
   string literal such as `FROM '/etc/passwd'` into a file read while sqlglot
-  parses it as an ordinary identifier. Hardening therefore rejects DML and
-  non-temp CREATE roots even behind a CTE prefix, denies the host-reaching
-  functions regardless of policy, and requires every file path to carry an
-  allowed scheme (`RAW_PATH_SCHEMES`, default `s3://`, case-insensitive).
-  Each of these was verified executable before the fix.
+  parses it as an ordinary identifier. A table function behind `LATERAL`
+  sits under a different node than one in a plain FROM, and U+200B, U+2060
+  and U+FEFF are blanks to DuckDB but part of a name to sqlglot. Hardening
+  therefore rejects DML and non-temp CREATE roots even behind a CTE prefix,
+  denies the host-reaching functions regardless of policy, checks table
+  functions and paths in both node kinds, requires every file path to carry an
+  allowed scheme (`RAW_PATH_SCHEMES`, default `s3://`, case-insensitive), and
+  refuses those three characters anywhere in a statement, text literals
+  included.
 
 ### Lake Formation as the policy authority
 
@@ -557,7 +612,8 @@ what"), engine-neutral like the first.
   whole-prefix globs for the unrestricted role) without a predicate on its
   partition column in scope is rejected with an actionable message. Temp
   tables, `_r_<n>` tables and catalog-leg tables are exempt — the catalog
-  prunes by metadata. Rationale: `EXPLAIN` estimates are not a trustworthy
+  prunes by metadata — and a schema-qualified view (`main.<view>`) is not
+  recognised, so neither this gate nor the expansion below applies to it. Rationale: `EXPLAIN` estimates are not a trustworthy
   refusal basis on cloud engines; the predicate is the cost control.
 - **Path expansion**: `WHERE date BETWEEN a AND b` / `= a` / `IN (…)` /
   `>= a AND <= b` on a raw view is rewritten to
@@ -743,8 +799,8 @@ ATTACHed into the engine and the agent process holds no source credential.
   the warehouse is optional to deploy — `-c withSources=true` — and the eval
   skips a source case the deployment does not expose, `EVAL_DEPLOYED_SOURCES`).
 - **Degraded identity is labelled, not hidden**: a source reached with a
-  service identity returns what that identity sees; such rows carry
-  `degraded` on the handle and in the audit line (`GATEWAY_DEGRADED_TOOLS`).
+  service identity returns what that identity sees; the audit line of such a
+  fetch carries `degraded` when `GATEWAY_DEGRADED_TOOLS` names the source.
 - Tool results are untrusted content exactly like table rows (marked, never
   instructions); a hostile source is one of the threat model's modelled
   threats.
@@ -1055,8 +1111,12 @@ like the deployed catalog (from the table cards, so no network): 6 personas ×
 table-level deny cell per restricted persona, one foreign-handle cell per
 persona and one source-denied cell per restricted persona (a Gateway source
 derived from the policies as one the persona does not hold, refused with
-nothing landed) = 196. The expected outcome of a cell is derived from the policy, not
-written by hand, and the matrix runs in the unit suite
+nothing landed) = 196. Another 138 decoy-name cells cover every table a
+restricted persona may not read, in three shapes (`decoy_cte`, `decoy_alias`,
+`decoy_nested_cte`): the statement gives one of its own names that table's
+name, and the read stays refused. That makes 334. The expected outcome of a
+cell is derived from the policy, not written by hand, and the matrix runs in
+the unit suite
 (`tests/unit/test_gov_matrix.py`); `scripts/run_matrix.py` renders
 [governance-matrix.md](governance-matrix.md).
 
@@ -1103,7 +1163,7 @@ characters, truncation flagged): at the earlier 400-character cut, the eval's
   deployment ([eval-results-2026-10-29.md](eval-results-2026-10-29.md); the
   earlier 50/52 run with per-case traces is [eval-results.md](eval-results.md)).
   Lake Formation idempotence 20/20 with a negative control. Governance
-  coverage matrix 196/196; 772 unit tests, no network.
+  coverage matrix 334/334; 1071 unit tests, no network.
 
 ## DuckLake catalog forms
 

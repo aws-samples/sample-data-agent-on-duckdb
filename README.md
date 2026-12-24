@@ -253,7 +253,7 @@ gate below is a deterministic code location, not a prompt instruction.
 
 | Gate | Failure it closes | Mechanism | Knobs |
 |---|---|---|---|
-| **Cost gate** | one sentence scans the whole table | a raw partitioned source without a partition predicate is refused before execution; `=` / `IN` / `BETWEEN` literals are expanded into explicit per-partition paths (no prefix LIST); composes with governance's row bounds | `MAX_EXPANDED_PARTITIONS` 366 · `UPGRADE_ADVICE_PATHS` 120 |
+| **Cost gate** | one sentence scans the whole table | a raw partitioned source, named by its bare view name, without a partition predicate is refused before execution; `=` / `IN` / `BETWEEN` literals are expanded into explicit per-partition paths (no prefix LIST); composes with governance's row bounds | `MAX_EXPANDED_PARTITIONS` 366 · `UPGRADE_ADVICE_PATHS` 120 |
 | **Results never truncated** | the model reads a truncated result as the whole answer | results are materialized as `_r_<n>` — a server-minted handle bound to the session owner, with `created_at` and a stated lifetime; small results return inline, large ones return a schema summary, three labelled samples and the read-back path; a capped result always says it is capped, and a grouped metric that fills its limit says it is a top-N | `MAX_RESULT_ROWS` 200 · `MAX_MATERIALIZE_ROWS` 1,000,000 · `RESULT_TABLE_LRU` 100 |
 | **History compression** | long sessions overflow the context | at 60% of the model window (measured from the last Bedrock usage), old materialized results become one line pointing at `_r_<n>`; superseded first, the current turn never touched | `COMPRESSION_THRESHOLD` 0.6 |
 | **Generated data map** | hand-written schema docs drift; with many tables the model guesses | the L0 map is generated from the engine catalog at first invoke and filtered to the role; `search_schema` ranks tables with in-engine `fts` (BM25) over names, columns, cards and wiki, zero network; cards, prompt doc and engine schema are reconciled three ways | `DATAMAP_PROBE_PARTITION` |
@@ -293,17 +293,22 @@ parsed does not run.
 | **AuthZ** | `data_agent/governance/` | principal → role → policy; RLS predicates ANDed in, denied columns `EXCLUDE`d; selecting a denied column explicitly is a clean refusal naming column and role |
 | **Policy** | **AWS Lake Formation** when present (`LF_GOVERNANCE`); `GOVERNANCE_POLICIES` (JSON env) otherwise | validated at startup — a typo fails the process |
 
-**Completeness.** The rewrite covers every statement shape; each rule below
-closed a bypass that was proven executable against this code:
+**Completeness.** The rewrite covers every statement shape; each rule below is
+held by adversarial tests that run in CI:
 
 | Rule | Closes |
 |---|---|
-| a restricted role may reference only the tables its policy names (plus its own session tables and statement-local names) | a mounted-but-unlisted table — another scenario's, or the runtime's own `cw_logs` — read ungoverned |
+| a restricted role may reference only the tables its policy names, plus its own session tables (bare or `temp.`) and the statement's CTEs; any other qualified name is the real table | a mounted-but-unlisted table — another scenario's, the runtime's own `cw_logs`, or the engine's catalog views — read ungoverned |
 | statement shapes are an allowlist on the parsed root | `EXPLAIN ANALYZE` and other opaque commands passing through, or leaking denied-row cardinality in a plan |
-| a local name may not shadow a governed table | `WITH cex_deposit_labels AS (…)` unguarding the real table |
+| a local name (CTE, temp table or view, alias) may not reuse the name of any durable relation a bare name can reach — every scenario's and every policy's tables, the engine's own catalog views — listed in the role's policy or not | `WITH cex_deposit_labels AS (…)` unguarding the real table, or taking an unlisted table's name out of the check above |
+| the engine's own parser must read exactly the relations the rewrite decided on, and no table function beyond `range`, `generate_series` and `unnest`; the two readings of the rewritten statement are compared, reference by reference | whatever the rewrite's parser cannot see: `LATERAL query_table('cw_logs')`, a zero-width character the engine takes for a blank |
 | no identity or no policy means the built-in `deny-all` floor | a missing claim becoming the admin role |
 | DML behind a CTE prefix is rejected for every role | `WITH x AS (SELECT 1) DELETE …` |
-| host-reaching functions and non-`s3://` paths are refused for every role | `read_text('/proc/self/environ')`, `FROM '/etc/passwd'` |
+| host-reaching functions and non-`s3://` paths are refused for every role | `read_text('/proc/self/environ')`, `FROM '/etc/passwd'`, `FROM LATERAL read_csv('/etc/passwd')` |
+
+The first four rules apply to restricted roles; the unrestricted role's SQL is
+not rewritten. All of them are about rows and columns: catalog metadata is out
+of scope ([design notes](docs/design.md#why-the-governance-layer-is-a-sql-rewrite)).
 
 ### Lake Formation as the policy authority
 
@@ -348,19 +353,22 @@ filter / column exclusion and executes, an unlisted table is refused before
 the engine. Zero network, zero tokens; the cells run as unit tests in CI, and a
 new governed table or persona adds cells with nothing to edit.
 
-| Persona | raw | s3t | glue | dl | mcp | tool | unlisted table | foreign handle |
-|---|---|---|---|---|---|---|---|---|
-| admin | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | — | refused |
-| investigator | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | refused |
-| junior | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | refused |
-| finops | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | refused |
-| secops | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | refused |
-| secops-junior | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | refused |
+| Persona | raw | s3t | glue | dl | mcp | tool | unlisted table | decoy names | foreign handle |
+|---|---|---|---|---|---|---|---|---|---|
+| admin | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | — | — | refused |
+| investigator | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | 12/12 refused | refused |
+| junior | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | 12/12 refused | refused |
+| finops | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | 36/36 refused | refused |
+| secops | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | 39/39 refused | refused |
+| secops-junior | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | refused | 39/39 refused | refused |
 
 6 personas × 6 paths × 5 shapes (plain, CTE, set operation, derived-table
 alias, `CREATE TEMP TABLE … AS`) = 180 cells + 5 unlisted-table + 6
-foreign-handle + 5 source-denied cells, **196/196**. The `mcp` path takes the
-role from a token rather than a fixture; the `tool` path JOINs a tool result
+foreign-handle + 5 source-denied + 138 decoy-name cells, **334/334**. A decoy
+cell reads a table the persona may not see while the statement gives one of its
+own names — a CTE, an alias, a CTE in a nested scope — that table's name. The
+`mcp` path takes the role from a token rather than a fixture; the `tool` path
+JOINs a tool result
 (an owner-bound, `data:«…»`-marked handle) with the persona's governed table,
 which keeps exactly the rewrite the direct path gives. Report:
 [docs/governance-matrix.md](docs/governance-matrix.md); `python
@@ -894,7 +902,7 @@ All framework knobs are documented in `.env.example`.
 | `scripts/mcp_stdio_proxy.py` · `scripts/claude_code_mcp.sh` | Local stdio MCP server that proxies to the runtime with a self-refreshing token (register once in your coding agent); one-off project-scoped config with a 60-minute token |
 | `scripts/mcp_invoke.py` · `scripts/gateway_invoke.py` | The MCP surface as a coding agent sees it; the outbound Gateway and its 401 challenge |
 | `scripts/jwt_invoke.py` · `scripts/stream_smoke.py` · `scripts/ab_compare.py` | Headless invoke (JWT / SigV4) · in-process vs query-service comparison |
-| `tests/unit/` | 772 unit tests — gate, governance, Lake Formation compile, Cedar rendering, cost, results, working-set handles, context, data map, wiki and card assets, table-card reconcile, governance matrix (196 cells), semantic layer and verified queries (incl. injection forms), feedback, statement stats, eval judges, audit, pipeline stages; no network |
+| `tests/unit/` | 1071 unit tests — gate, governance, Lake Formation compile, Cedar rendering, cost, results, working-set handles, context, data map, wiki and card assets, table-card reconcile, governance matrix (334 cells), semantic layer and verified queries (incl. injection forms), feedback, statement stats, eval judges, audit, pipeline stages; no network |
 | `docs/design.md` | Design notes: the layers and invariants, identity model, context-layer mechanisms, semantic layer and its assets, Lake Formation as the policy authority, outbound sources, evaluation method, decision table |
 | `docs/threat-model/` | Threat model (Threat Composer format + report) |
 

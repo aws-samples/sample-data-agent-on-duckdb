@@ -7,8 +7,8 @@ the two compatibility legs (glue, dl) to the two primary paths (raw, s3t);
 `--with-mcp` adds the MCP surface, `--with-tool` the tool path (a Gateway
 result landed as a handle and joined with the governed table).
 
-  python scripts/run_matrix.py              # 6 × 2 × 5 + deny cells
-  python scripts/run_matrix.py --all-paths  # 6 × 4 × 5 + deny cells
+  python scripts/run_matrix.py              # 6 × 2 × 5 + deny and decoy cells
+  python scripts/run_matrix.py --all-paths  # 6 × 4 × 5 + deny and decoy cells
   python scripts/run_matrix.py --all-paths --with-mcp --with-tool   # every path
 """
 
@@ -50,7 +50,8 @@ def main() -> None:
         paths = (*paths, gm.TOOL_PATH)
     rows = gm.run_matrix(paths)
     stamp = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%MZ")
-    core = [r for r in rows if r["shape"] != "deny"]
+    core = [r for r in rows if r["shape"] in gm.SHAPES]
+    decoy = [r for r in rows if r["shape"] in gm.DECOY_SHAPES]
     deny = [r for r in rows if r["shape"] == "deny" and r["path"] == "raw"]
     foreign = [r for r in rows if r["expected"] == "foreign_handle"]
     srcdeny = [r for r in rows if r["expected"] == "source_denied"]
@@ -76,6 +77,10 @@ def main() -> None:
         if gm.TOOL_PATH in paths
         else ""
     )
+    extra += (
+        f", plus {len(decoy)} decoy-name cells ({', '.join(gm.DECOY_SHAPES)}: a local name "
+        "equal to an unlisted table's, for every table a restricted persona may not read)"
+    )
     body = [
         f"# Governance coverage matrix · {stamp}",
         "",
@@ -93,7 +98,10 @@ def main() -> None:
         "Legend: a cell passes when the `rewrite` trace event matches the policy — the "
         "unrestricted role passes unchanged; a table named with a rule gets its row filter "
         "and/or column exclusion and executes; a table named with `{}` passes unchanged; an "
-        "unlisted table is refused before the engine (`not in the access policy`)." + tool_legend,
+        "unlisted table is refused before the engine (`not in the access policy`), and stays "
+        "refused when the statement also introduces a local name equal to that table's: a CTE "
+        "beside a qualified reference, a derived-table alias, a CTE in a nested scope."
+        + tool_legend,
     ]
     Path(args.out).write_text("\n".join(body) + "\n", encoding="utf-8")
     ok = sum(r["ok"] for r in rows)

@@ -23,6 +23,10 @@ Expected outcome per cell is DERIVED from the policy, never hand-written:
                its policy's `sources` allowlist does not name: refused by the
                agent-side half of the dual allowlist BEFORE any outbound
                call, audited `stage=source`
+The `decoy_*` shapes are `rejected` cells too: for every unlisted
+table a persona could reach, a statement that also introduces a LOCAL name
+equal to that table's — a CTE beside a qualified reference, a derived-table
+alias, a CTE in a nested scope. The local name must not stand in for the table.
 A cell passes when the `rewrite` trace event and the outcome agree with that.
 
 The `tool` path is the sixth path: rows
@@ -69,6 +73,7 @@ MCP_PATH = "mcp"
 TOOL_PATH = "tool"
 EVERY_PATH = (*ALL_PATHS, MCP_PATH, TOOL_PATH)
 SHAPES = ("plain", "cte", "setop", "derived_alias", "create_temp_as")
+DECOY_SHAPES = ("decoy_cte", "decoy_alias", "decoy_nested_cte")
 TOOL_SOURCE = "labels-api___screen_addresses"  # the source the rows are attributed to
 # a concrete tool name per known gateway target, for the source-denied cells
 SOURCE_ATTEMPTS = {"labels-api": TOOL_SOURCE, "redshift": "redshift___cost_total"}
@@ -99,7 +104,7 @@ class Cell:
     persona: str  # eval persona name (personas.yaml)
     role: str  # tenant:role
     path: str  # raw | s3t | glue | dl | mcp | tool
-    shape: str  # one of SHAPES, or "deny" (table-level deny / foreign handle)
+    shape: str  # one of SHAPES / DECOY_SHAPES, or "deny" (table-level deny / foreign handle)
     table: str  # bare logical table ("(foreign handle)" for the tool deny cell)
     ref: str  # how the statement names it
     sql: str  # tool path: contains HANDLE, replaced by the minted `_r_<n>` at run time
@@ -180,18 +185,20 @@ def deny_source(role: str) -> str | None:
     return None
 
 
+def unlisted_tables(role: str, tables: list[str]) -> list[str]:
+    """The tables of `tables` the persona's policy does NOT name. Empty for admin."""
+    pol = policy_of(role)
+    if pol.get("allow_raw_paths") and not pol.get("tables"):
+        return []
+    return [t for t in tables if t not in (pol.get("tables") or {})]
+
+
 def deny_table(role: str, all_tables: list[str]) -> str | None:
     """A mounted table the persona's policy does NOT name (cross-scenario or
     admin-only) — the table-level deny-by-default cell. None for admin."""
-    pol = policy_of(role)
-    if pol.get("allow_raw_paths") and not pol.get("tables"):
-        return None
-    named = set(pol.get("tables") or {})
     # prefer cw_logs (admin-only by omission), then any unlisted table
-    for t in ["cw_logs", *sorted(all_tables)]:
-        if t in all_tables and t not in named:
-            return t
-    return None
+    unlisted = unlisted_tables(role, sorted(all_tables))
+    return "cw_logs" if "cw_logs" in unlisted else next(iter(unlisted), None)
 
 
 # -------------------------------------------------------------- statements
@@ -223,6 +230,21 @@ def statement(shape: str, ref: str, pred: str, n: int, handle: str | None = None
         return f"SELECT count(*) AS n FROM ({base}) AS d"
     if shape == "create_temp_as":
         return f"CREATE TEMP TABLE m_{n} AS {base}"
+    raise ValueError(shape)
+
+
+def decoy_statement(shape: str, table: str, ref: str, pred: str) -> str:
+    """A read of `ref` (an unlisted table) beside a local name equal to `table`."""
+    if shape == "decoy_cte":  # a qualified reference resolves past any CTE
+        qualified = ref if "." in ref else f"main.{ref}"
+        return f"WITH {table} AS (SELECT 1) SELECT count(*) AS n FROM {qualified} WHERE {pred}"
+    if shape == "decoy_alias":  # an alias never names a FROM item
+        return f"SELECT count(*) AS n FROM {ref} AS d, (SELECT 1) AS {table} WHERE {pred}"
+    if shape == "decoy_nested_cte":  # visible only inside its own subquery
+        return (
+            f"SELECT count(*) AS n FROM {ref} WHERE {pred} "
+            f"AND EXISTS (WITH {table} AS (SELECT 1) SELECT 1)"
+        )
     raise ValueError(shape)
 
 
@@ -317,6 +339,15 @@ def cells(paths: tuple[str, ...] = ALL_PATHS, shapes: tuple[str, ...] = SHAPES) 
                     cls,
                 )
             )
+        # decoy cells: every unlisted table on the raw path, and the slice on each
+        # catalog leg the persona's policy does not open
+        for path in (p for p in paths if p in ALL_PATHS):
+            for table in unlisted_tables(role, all_tables if path == "raw" else [LEG_TABLE]):
+                exp, rls, cls = expected_for(role, table)
+                ref = ref_for(path, table)
+                for shape in DECOY_SHAPES:
+                    sql = decoy_statement(shape, table, ref, _pred(table, path))
+                    out.append(Cell(persona, role, path, shape, table, ref, sql, exp, rls, cls))
     return out
 
 
@@ -500,6 +531,7 @@ def run_cell(cell: Cell) -> dict:
     result = items[-1] if isinstance(items[-1], str) else ""
     rejected = bool(rewrite.get("rejected"))
     executed = bool(result) and not result.startswith("ERROR")
+    is_decoy = cell.shape in DECOY_SHAPES
     if cell.expected == "foreign_handle":
         if gate.get("allowed", True) or not gate.get("handle"):
             problems.append("a handle minted by another principal was not refused at the gate")
@@ -510,8 +542,13 @@ def run_cell(cell: Cell) -> dict:
     elif cell.expected == "rejected":
         if not rejected:
             problems.append("expected table-level rejection, statement was allowed")
-        elif "not in the access policy" not in rewrite.get("reason", ""):
+        elif not any(
+            why in rewrite.get("reason", "")
+            for why in ("not in the access policy", *(["shadow"] if is_decoy else []))
+        ):
             problems.append(f"rejected for another reason: {rewrite.get('reason', '')[:80]}")
+        if executed:
+            problems.append("the statement reached the engine")
     else:
         if rejected:
             problems.append(f"unexpected rejection: {rewrite.get('reason', '')[:100]}")
@@ -573,7 +610,8 @@ def run_matrix(paths: tuple[str, ...] = ALL_PATHS) -> list[dict]:
 
 
 def render(rows: list[dict], paths: tuple[str, ...]) -> str:
-    """Markdown: one table persona × path (cells passed / total), then failures."""
+    """Markdown: one table persona × path (cells passed / total), then failures.
+    The decoy column sums the DECOY_SHAPES cells over every unlisted table and path."""
     by = {}
     for r in rows:
         by.setdefault((r["persona"], r["path"]), []).append(r)
@@ -584,18 +622,20 @@ def render(rows: list[dict], paths: tuple[str, ...]) -> str:
         + " | ".join(paths)
         + " | "
         + " | ".join(f"deny ({d})" for d in deny_cols)
-        + " |",
-        "|---|" + "---|" * (len(paths) + len(deny_cols)),
+        + " | decoy names |",
+        "|---|" + "---|" * (len(paths) + len(deny_cols) + 1),
     ]
     for p in personas_:
         cells_ = []
         for path in paths:
-            rs = [r for r in by.get((p, path), []) if r["shape"] != "deny"]
+            rs = [r for r in by.get((p, path), []) if r["shape"] in SHAPES]
             cells_.append(f"{sum(r['ok'] for r in rs)}/{len(rs)}" if rs else "—")
         for d in deny_cols:
             deny = [r for r in by.get((p, d), []) if r["shape"] == "deny"]
             label = ", ".join(sorted({r["table"] for r in deny}))
             cells_.append(f"{sum(r['ok'] for r in deny)}/{len(deny)} ({label})" if deny else "—")
+        decoys = [r for r in rows if r["persona"] == p and r["shape"] in DECOY_SHAPES]
+        cells_.append(f"{sum(r['ok'] for r in decoys)}/{len(decoys)}" if decoys else "—")
         lines.append(f"| {p} | " + " | ".join(cells_) + " |")
     total, ok = len(rows), sum(r["ok"] for r in rows)
     lines += ["", f"**{ok}/{total} cells pass** ({ok / total:.0%})."]

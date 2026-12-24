@@ -413,13 +413,13 @@ def test_governed_flag_false_for_unrestricted(local_conn):
 # ═══════════════════════════════════════════════════════════════════════════
 # Table-level deny-by-default (threat model T001/T002): a restricted
 # principal may reference ONLY the tables its policy names, session temp
-# objects it created, or names local to the statement. A mounted-but-unlisted
-# table used to execute ungoverned (the rewrite only guards NAMED tables).
+# objects it created, or the statement's own CTEs. The rewrite only guards
+# NAMED tables, so a mounted-but-unlisted one must be refused outright.
 # ═══════════════════════════════════════════════════════════════════════════
 @pytest.fixture()
 def two_scenario_conn(local_conn):
     """Tables from both shipped scenarios mounted together — the default
-    configuration in which the finding was reproduced."""
+    configuration."""
     local_conn.execute(
         "CREATE TABLE cex_deposit_labels AS SELECT 'exchange-a' AS exchange, "
         "'cust-1' AS subject_identity, '0xabc' AS address"

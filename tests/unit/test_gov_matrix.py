@@ -39,10 +39,14 @@ def matrix_env(matrix_engine, monkeypatch):
 
 
 def test_matrix_shape_is_six_personas_by_six_paths_by_five_shapes_plus_deny_cells():
-    core = [c for c in CELLS if c.shape != "deny"]
+    core = [c for c in CELLS if c.shape in gm.SHAPES]
     assert len(core) == 6 * 6 * 5 == 180
-    assert len(gm.cells(gm.PRIMARY_PATHS)) == 6 * 2 * 5 + 5  # main line + 5 deny cells
-    assert len(gm.cells()) == 6 * 4 * 5 + 5  # the four S3 access methods
+
+    def undecoyed(paths):
+        return [c for c in gm.cells(paths) if c.shape not in gm.DECOY_SHAPES]
+
+    assert len(undecoyed(gm.PRIMARY_PATHS)) == 6 * 2 * 5 + 5  # main line + 5 deny cells
+    assert len(undecoyed(gm.ALL_PATHS)) == 6 * 4 * 5 + 5  # the four S3 access methods
     deny = [c for c in CELLS if c.shape == "deny" and c.path == "raw"]
     assert {c.table for c in deny} == {"cw_logs"}  # admin-only by omission, every persona
     assert {c.expected for c in deny} == {"rejected"}
@@ -78,6 +82,28 @@ def test_matrix_shape_is_six_personas_by_six_paths_by_five_shapes_plus_deny_cell
     assert all(
         c.expected == "ungoverned" for c in CELLS if c.persona == "admin" and c.shape != "deny"
     )
+
+
+def test_decoy_cells_cover_every_unlisted_table_of_every_restricted_persona():
+    """A local name equal to an unlisted table's: three shapes per
+    unlisted mounted table on the raw path, plus the slice on each catalog leg
+    for the personas that may not read it — derived from policies and views."""
+    decoys = [c for c in CELLS if c.shape in gm.DECOY_SHAPES]
+    assert {c.expected for c in decoys} == {"rejected"}
+    mounted = {t for sc in gm.scenarios_all_on() for t in sc.views}
+    for persona, role in gm.personas().items():
+        mine = [c for c in decoys if c.persona == persona]
+        if persona == "admin":
+            assert mine == []
+            continue
+        unlisted = mounted - set(gm.policy_of(role)["tables"])
+        assert "cw_logs" in unlisted
+        raw = {(c.table, c.shape) for c in mine if c.path == "raw"}
+        assert raw == {(t, s) for t in unlisted for s in gm.DECOY_SHAPES}
+        leg_paths = {c.path for c in mine if c.path != "raw"}
+        assert leg_paths == ({"s3t", "glue", "dl"} if gm.LEG_TABLE in unlisted else set())
+    assert len(decoys) == 37 * 3 + 3 * 3 * 3 == 138
+    assert len(CELLS) == 196 + 138 == 334
 
 
 @pytest.mark.parametrize("cell", CELLS, ids=[c.id for c in CELLS])

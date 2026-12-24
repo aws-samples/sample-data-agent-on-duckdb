@@ -8,7 +8,9 @@ persistence risk. No persistent writes, no ATTACH from SQL, no COPY TO.
 
 from __future__ import annotations
 
+import json
 import re
+import threading
 
 import duckdb
 
@@ -40,6 +42,47 @@ def single_statement(sql: str) -> bool:
         return len(duckdb.extract_statements(sql)) <= 1
     except Exception:  # noqa: BLE001 — unparseable: DuckDB will reject it too
         return True
+
+
+_parser: duckdb.DuckDBPyConnection | None = None
+_parser_lock = threading.Lock()
+
+
+def references(sql: str) -> tuple[list[tuple[str, str, str]], set[str]]:
+    """What the ENGINE's own parser says a query reads: every relation reference
+    as written, (catalog, schema, name) in lower case with "" for an absent
+    part, and the names of the table functions it calls. CTE references are
+    included — this is the syntax tree, nothing is resolved.
+
+    Same reasoning as `single_statement`: a second parser can be wrong about
+    what DuckDB will do, DuckDB's cannot. Runs on a private empty connection
+    (no data, no network, no engine lock; ~0.3 ms). Raises ValueError with the
+    engine's message when it cannot parse or serialize the query (it takes
+    SELECT-shaped ones only: pass the query of a CREATE, not the CREATE)."""
+    global _parser
+    with _parser_lock:
+        if _parser is None:
+            _parser = duckdb.connect(config={"threads": 1})
+        doc = json.loads(
+            _parser.execute("SELECT json_serialize_sql(?::VARCHAR)", [sql]).fetchone()[0]
+        )
+    if doc.get("error"):
+        raise ValueError(doc.get("error_message") or "not a query")
+    tables: list[tuple[str, str, str]] = []
+    functions: set[str] = set()
+    stack = [doc["statements"]]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("type") == "BASE_TABLE":
+                parts = (node["catalog_name"], node["schema_name"], node["table_name"])
+                tables.append(tuple(p.lower() for p in parts))
+            elif node.get("type") == "TABLE_FUNCTION":
+                functions.add(node["function"]["function_name"].lower())
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return tables, functions
 
 
 def strip_leading_comments(sql: str) -> str:
