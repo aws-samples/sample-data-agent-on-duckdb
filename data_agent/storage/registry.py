@@ -7,6 +7,7 @@ one module under `scenarios/` plus one entry in SCENARIOS.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 from . import legs
@@ -51,6 +52,13 @@ def cards(scenarios: Iterable[Scenario] | None = None) -> dict[str, TableCard]:
     for s in SCENARIOS if scenarios is None else scenarios:
         out.update({k.lower(): v for k, v in s.cards.items()})
     return out
+
+
+def macro_names() -> frozenset[str]:
+    """Table macros of every enabled scenario, by the name a statement calls."""
+    ddl = (m for s in enabled(SCENARIOS) for m in s.macros)
+    found = (re.search(r"\bMACRO\s+(\w+)\s*\(", m, re.IGNORECASE) for m in ddl)
+    return frozenset(m[1].lower() for m in found if m)
 
 
 def catalog_doc(active_legs: list[str], scenarios: Iterable[Scenario] | None = None) -> str:

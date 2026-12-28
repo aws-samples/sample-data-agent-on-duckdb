@@ -6,6 +6,8 @@ becomes `(SELECT * EXCLUDE (...) FROM <table> WHERE <pred>) AS <alias>`.
 
 from __future__ import annotations
 
+from collections import Counter
+
 from sqlglot import exp, parse_one
 
 from data_agent.storage import registry
@@ -42,12 +44,11 @@ _ENGINE_FUNC_ALLOWED = frozenset({"range", "generate_series", "unnest"})
 # function check — an allowlist on the AST, because the failure mode of a
 # denylist is silent: sqlglot parses anything it does not model (EXPLAIN,
 # `SHOW <table>`, future syntax) into an opaque `exp.Command` that contains
-# NO exp.Table nodes, so the rewrite loop found nothing to guard and returned
-# the statement untouched. `EXPLAIN ANALYZE SELECT ... FROM cex_deposit_labels`
-# then executed the ungoverned query and returned real cardinalities of
-# denied rows in the plan — a fail-open the read-only gate lets through
-# because "explain" is a read keyword. Anything outside this tuple is rejected
-# for restricted principals; the unrestricted role never reaches this check.
+# NO exp.Table nodes, so a rewrite loop finds nothing to guard and returns the
+# statement untouched. `EXPLAIN ANALYZE SELECT ... FROM cex_deposit_labels`
+# would execute the ungoverned query and return real cardinalities of denied
+# rows in the plan. Anything outside this tuple is rejected for restricted
+# principals; the unrestricted role never reaches this check.
 _GOVERNABLE_ROOTS = (
     exp.Select,
     exp.SetOperation,  # UNION / INTERSECT / EXCEPT
@@ -132,19 +133,27 @@ def _relation_names() -> frozenset[str]:
     return frozenset(n.lower() for n in known)
 
 
-# The engine's own reading of a query, compute.gate.references: wired by
-# the pipeline like the listers. No parser → every rewritten statement is refused.
+# The engine's own reading of a query, compute.gate: wired by the
+# pipeline like the listers. No parser -> every rewritten statement is refused.
 _reference_parser = None
+_guard_finder = None
+_expansion_checker = None
 
 
-def set_reference_parser(fn) -> None:
-    """Register `fn(query) -> (relation references, table function names)`."""
-    global _reference_parser
-    _reference_parser = fn
+def set_reference_parser(references, references_inside, differs_only_by) -> None:
+    """Register `references(query) -> (relation references, table function names)`,
+    `references_inside(query, selects) -> relation references` and
+    `differs_only_by(before, after, calls) -> bool`."""
+    global _reference_parser, _guard_finder, _expansion_checker
+    _reference_parser = references
+    _guard_finder, _expansion_checker = references_inside, differs_only_by
 
 
-def _verify_engine_reading(tree: exp.Expression) -> None:
-    """The engine must read exactly the relations the rewrite decided on.
+def _verify_engine_reading(
+    tree: exp.Expression, ruled: frozenset[str] = frozenset(), guards: list[str] | None = None
+) -> None:
+    """The engine must read exactly the relations the rewrite decided on, and every
+    one with a row or column rule (`ruled`) as the FROM of its guard (`guards`).
 
     Every rule above reasons on sqlglot's tree, and DuckDB executes its own
     reading of the re-printed text. Wherever the two differ, a reference exists
@@ -155,7 +164,10 @@ def _verify_engine_reading(tree: exp.Expression) -> None:
 
     Counted, not compared as sets: a second, unguarded read of a table that is
     also read guarded must not hide behind the first. The price is a few forms
-    DuckDB's parser duplicates (`CASE (subquery) WHEN .. WHEN ..`). Scalar
+    DuckDB's parser duplicates (`CASE (subquery) WHEN .. WHEN ..`). The guards are
+    looked up in the engine's tree as well: what is compared is the printed text,
+    and a literal printed wrongly can carry a guard off into a string or a comment
+    and leave as many references as before. Scalar
     functions are not compared: a catalog macro such as pg_get_viewdef() is a
     plain call in both trees (metadata, docs/design.md "Out of scope")."""
     query = tree.expression if isinstance(tree, exp.Create) else tree
@@ -167,16 +179,39 @@ def _verify_engine_reading(tree: exp.Expression) -> None:
         if isinstance(t.this, exp.Identifier)
     )
     try:
-        tables, functions = _reference_parser(query.sql(dialect="duckdb"))
+        text = query.sql(dialect="duckdb")
+        tables, functions = _reference_parser(text)
+        ruled_reads = Counter(t for t in tables if t[2] in ruled)
+        if ruled_reads:
+            ruled_reads -= Counter(_guard_finder(text, guards or []))
     except Exception as e:  # noqa: BLE001 — no second reading → no statement (fail closed)
         raise ValueError(
             f"governance: what the statement reads cannot be verified, the engine says: {e}"
         ) from e
-    if sorted(tables) != decided or functions - _ENGINE_FUNC_ALLOWED:
+    if sorted(tables) != decided or functions - _ENGINE_FUNC_ALLOWED or ruled_reads:
         raise ValueError(
             "governance: the engine reads this statement differently from the policy rewrite — "
             "refused. Write tables as plain FROM / JOIN items; put a subquery used as a CASE "
             "operand, a function argument or in a named WINDOW into a CTE (the engine repeats it)"
+        )
+
+
+def verify_expansion(governed: str, final: str, calls: list) -> None:
+    """The last text before the engine, when the cost layer printed the statement
+    anew: `calls` are the (reader, paths) it put in place of partitioned sources.
+    For every role it opens nothing the rules refuse; for a restricted role it is
+    the governed statement and those calls, nothing else. Raises ValueError."""
+    hardening.check_final_text(final)
+    if policies.active_policy().get("allow_raw_paths", False):
+        return
+    try:
+        same = _expansion_checker(governed, final, calls)
+    except Exception as e:  # noqa: BLE001 - no comparison -> no statement (fail closed)
+        raise ValueError(f"governance: the final statement cannot be verified ({e})") from e
+    if not same:
+        raise ValueError(
+            "governance: the engine reads the final statement differently from the governed one - "
+            "refused. Write string literals without escapes (no E'...')"
         )
 
 
@@ -314,7 +349,8 @@ def _unlisted_references(tree: exp.Expression, governed_tables: dict) -> list[st
 
 def apply_governance(sql: str) -> str:
     """Rewrite one statement under the active policy. Raises ValueError to
-    reject. Returns the (possibly unchanged) SQL string."""
+    reject (EngineSyntaxError, with the engine's message, for text it cannot parse).
+    Returns the (possibly unchanged) SQL string."""
     policy = policies.active_policy()
     if policy.get("deny_all", False):
         raise ValueError(
@@ -415,12 +451,14 @@ def apply_governance(sql: str) -> str:
     # exposed either way (fail-closed); this just makes the boundary legible.
     _reject_denied_columns(tree, governed_tables)
 
+    guards = []
     for tbl in list(tree.find_all(exp.Table)):
         name = tbl.name.lower()
         rule = governed_tables.get(name)
         if not rule:  # unlisted (refused above) or listed with no restriction ({})
             continue
         guard = _guard_subquery(tbl, rule)
+        guards.append(guard.this.sql(dialect="duckdb"))
         parent = tbl.parent
         if isinstance(parent, exp.Describe | exp.Summarize) and parent.this is tbl:
             # DESCRIBE <table> / SUMMARIZE <table> take a relation, not a
@@ -429,8 +467,11 @@ def apply_governance(sql: str) -> str:
         else:
             tbl.replace(guard)
 
-    _verify_engine_reading(tree)
-    return tree.sql(dialect="duckdb")
+    ruled = frozenset(name for name, rule in governed_tables.items() if rule)
+    _verify_engine_reading(tree, ruled, guards)
+    governed = tree.sql(dialect="duckdb")
+    hardening.check_final_text(governed)  # a CREATE with its head, not only its query
+    return governed
 
 
 def _reject_denied_columns(tree, governed_tables: dict) -> None:

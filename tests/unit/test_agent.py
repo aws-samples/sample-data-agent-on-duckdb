@@ -368,8 +368,11 @@ def test_raw_path_access_rejected_for_restricted_role():
 
 def test_governance_fails_closed_on_unparseable_sql():
     governance.set_active_role(INVESTIGATOR)
-    with pytest.raises(ValueError, match="could not be parsed"):
+    with pytest.raises(ValueError, match="Parser Error"):  # the engine's own message
         governance.apply_governance("SELECT ??? FROM !!!")
+    # valid to the engine, not to the rewrite: refused all the same
+    with pytest.raises(ValueError, match="could not be parsed|cannot be governed"):
+        governance.apply_governance("SELECT X'41' AS a FROM cex_deposit_labels")
 
 
 def test_denied_column_explicit_select_is_cleanly_rejected(local_conn):

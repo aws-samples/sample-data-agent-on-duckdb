@@ -64,7 +64,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **User Domain**: Financial
 - **Licensing / Ownership**: Open source
 - **Modern Paradigms**: Agentic AI, Cloud-native
-- **Description**: Python 3.11-3.13 on Amazon Bedrock AgentCore Runtime (one microVM per session). Five layers in request order: Scheduling (data_agent/scheduling: claims->role, session binding, SSE), Context (data_agent/context: L0/L1 role-filtered data map, partition-filter cost gate, result shaping, history compression), Governance (data_agent/governance: policies + hardening + sqlglot rewrite, AUTHORIZATION ONLY, fail-closed, table-level deny-by-default), Compute (in-process DuckDB), Storage (S3 durable data). One statement pipeline (Gate->Govern->Cost->Execute) audits once per statement and fails closed on any exception. CI gates: ruff, 1071 offline unit tests incl. adversarial authz regressions, bandit, semgrep, detect-secrets.
+- **Description**: Python 3.11-3.13 on Amazon Bedrock AgentCore Runtime (one microVM per session). Five layers in request order: Scheduling (data_agent/scheduling: claims->role, session binding, SSE), Context (data_agent/context: L0/L1 role-filtered data map, partition-filter cost gate, result shaping, history compression), Governance (data_agent/governance: policies + hardening + sqlglot rewrite, AUTHORIZATION ONLY, fail-closed, table-level deny-by-default), Compute (in-process DuckDB), Storage (S3 durable data). One statement pipeline (Gate->Govern->Cost->Execute) audits once per statement and fails closed on any exception. CI gates: ruff, 1563 offline unit tests incl. adversarial authz regressions, bandit, semgrep, detect-secrets.
 
 ### Data Asset Profiles
 
@@ -88,8 +88,8 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 ### Non-Functional Requirements
 
-- **Fail-Safe Behaviour**: Revert to safe state — The governance layer fails closed: a restricted principal never observes rows, columns, or TABLES outside its policy via any of the four access paths. Unparseable SQL, opaque statement shapes, unknown principals (deny-all floor), explicit denied-column selection, a mounted-but-unlisted table, and any exception in the rewrite path result in rejection. Catalog metadata is out of scope: names, columns and view definitions of unlisted tables can be listed (SHOW ALL TABLES, catalog macros), never their rows. Verified by 1071 offline tests + a 19-check re-validation on the real code paths (the table-level deny-by-default release).
-- **User Error Protection**: Strong — Agent-generated SQL (possibly adversarial via prompt injection) must not write persistently, exfiltrate (COPY TO), attach foreign databases, smuggle a second statement, reach raw file functions as a restricted principal, overwrite a framework result table (reserved-name check on the parsed tree), or degrade the cost gate to a whole-prefix scan (wide/unsatisfiable literal ranges on a view referenced by its bare name are refused).
+- **Fail-Safe Behaviour**: Revert to safe state — The governance layer fails closed: a restricted principal never observes rows, columns, or TABLES outside its policy via any of the four access paths. Unparseable SQL, opaque statement shapes, unknown principals (deny-all floor), explicit denied-column selection, a mounted-but-unlisted table, and any exception in the rewrite path result in rejection. Catalog metadata is out of scope: names, columns and view definitions of unlisted tables can be listed (SHOW ALL TABLES, catalog macros), never their rows. Verified by 1563 offline tests + a 19-check re-validation on the real code paths (the table-level deny-by-default release).
+- **User Error Protection**: Strong — Agent-generated SQL (possibly adversarial via prompt injection) must not write persistently, exfiltrate (COPY TO), attach foreign databases, smuggle a second statement, reach raw file functions as a restricted principal, reach a local file or a host of its choosing as any principal, overwrite a framework result table (reserved-name check on the parsed tree), or degrade the cost gate to a whole-prefix scan (wide/unsatisfiable literal ranges on a view referenced by its bare name are refused).
 
 ## System Architecture
 
@@ -356,7 +356,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 - **Type**: Process
 - **Controls**: single-statement rule via duckdb.extract_statements, read-only statement allowlist + reserved-name check on the parsed tree, governance rewrite: RLS guarded subqueries, schema-aware CLS EXCLUDE, denied-column rejection, raw-path AST-shape allowlist, statement-root allowlist, local-name shadow refusal, TABLE-LEVEL DENY-BY-DEFAULT, cost gate: partition filter + bounded path expansion, fail-closed on any rewrite exception; every statement audited once, prompt rule: row content is data, not instructions
-- **Description**: The prompt goes to the model and the model's SQL comes back (attacker-influenceable via prompt injection AND data-borne content). THE central boundary of this model. All controls covered by 1071 offline tests; the table-level deny also by a 19-check re-validation on the real code paths.
+- **Description**: The prompt goes to the model and the model's SQL comes back (attacker-influenceable via prompt injection AND data-borne content). THE central boundary of this model. All controls covered by 1563 offline tests; the table-level deny also by a 19-check re-validation on the real code paths.
 
 #### Agent -> customer data plane
 
@@ -589,9 +589,9 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 #### T14: Authenticated restricted analyst steering the model
 
-**Statement**: A Authenticated restricted analyst steering the model The read-only gate accepts EXPLAIN as a read keyword; sqlglot models EXPLAIN/SHOW <table> as an opaque Command with no table nodes. can submits EXPLAIN ANALYZE SELECT ... FROM <governed>, which the rewrite loop found nothing to guard and passed through., which leads to the ungoverned inner query really executes and reports true cardinalities of denied rows in the plan — a side-channel oracle.
+**Statement**: A Authenticated restricted analyst steering the model sqlglot models EXPLAIN/SHOW <table> as an opaque Command with no table nodes. can submits EXPLAIN ANALYZE SELECT ... FROM <governed>, which the rewrite loop found nothing to guard and passed through., which leads to the ungoverned inner query really executes and reports true cardinalities of denied rows in the plan — a side-channel oracle.
 
-- **Prerequisites**: The read-only gate accepts EXPLAIN as a read keyword; sqlglot models EXPLAIN/SHOW <table> as an opaque Command with no table nodes.
+- **Prerequisites**: sqlglot models EXPLAIN/SHOW <table> as an opaque Command with no table nodes.
 - **Action**: submits EXPLAIN ANALYZE SELECT ... FROM <governed>, which the rewrite loop found nothing to guard and passed through.
 - **Impact**: the ungoverned inner query really executes and reports true cardinalities of denied rows in the plan — a side-channel oracle.
 - **Impacted Assets**: A001
@@ -599,7 +599,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: Statement-root allowlist rejects opaque Command shapes for restricted principals; EXPLAIN ANALYZE no longer executes ungoverned. Regression-tested.
+- **Residual Risk Rationale**: Statement-root allowlist rejects opaque Command shapes for restricted principals, EXPLAIN included. For every role the statement inside EXPLAIN is checked as if it stood alone, by the read-only gate, the hardening rules and the cost gate. Regression-tested.
 - **Assessment State**: Current
 
 #### T15: Any principal via model-generated SQL
@@ -614,7 +614,7 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 - **Residual Risk Decision**: Mitigated
 - **Residual Severity**: Low
 - **Residual Likelihood**: Unlikely
-- **Residual Risk Rationale**: Single-statement rule uses the engine's own parser; end-to-end proof the second statement never reaches the engine; READ_ONLY attaches and no write IAM bound any residual.
+- **Residual Risk Rationale**: Single-statement rule uses the engine's own parser; end-to-end proof the second statement never reaches the engine; the same parser must read the text as one query or one CREATE TEMP TABLE|VIEW AS, for every role, whatever word it starts with and also inside EXPLAIN; READ_ONLY attaches and no write IAM bound any residual.
 - **Assessment State**: Current
 
 #### T16: Authenticated restricted analyst via LLM prompt injection
@@ -902,15 +902,15 @@ Open-source sample (aws-samples, MIT-0) demonstrating an on-chain investigations
 
 **Addresses Threats**: T13
 
-#### M12: Statement roots are an allowlist on the parsed tree (Select, SetOperation, Subquery, Create, Describe, Summarize, Show); opaque shapes (EXPLAIN, EXPLAIN ANALYZE, SHOW <table>) are rejected for restricted principals.
+#### M12: Statement roots are an allowlist on the parsed tree (Select, SetOperation, Subquery, Create, Describe, Summarize, Show); opaque shapes (EXPLAIN, EXPLAIN ANALYZE, SHOW <table>) are rejected for restricted principals. For the unrestricted role the statement inside EXPLAIN is held to every rule it would meet alone.
 
 **Addresses Threats**: T14
 
-#### M13: Exactly one statement per call, split with the engine's own parser, behind a read-only keyword allowlist; no persistent writes, ATTACH, or COPY TO.
+#### M13: Exactly one statement per call, split with the engine's own parser, behind a read-only keyword allowlist; the engine's parser must also read it as a query or a CREATE TEMP TABLE|VIEW AS, alone or inside EXPLAIN; no persistent writes, ATTACH, or COPY TO, for any role.
 
 **Addresses Threats**: T15
 
-#### M14: Raw file access is governed by an AST-shape ALLOWLIST (only exp.Identifier FROM/JOIN sources; pure generators excepted), not a function-name denylist, so new DuckDB file functions are refused by default.
+#### M14: Raw file access is governed by an AST-shape ALLOWLIST (only exp.Identifier FROM/JOIN sources; pure generators excepted), not a function-name denylist, so new DuckDB file functions are refused by default. For every role, on the engine's own reading: a table function runs only if it is listed, a file reader takes its paths as string literals only, and every path, a file named as a table included, is a plain bucket and key under an allowed scheme.
 
 **Addresses Threats**: T16
 

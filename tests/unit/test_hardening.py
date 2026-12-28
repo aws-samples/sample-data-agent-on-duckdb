@@ -331,7 +331,7 @@ def test_the_comparison_counts_references_and_their_qualifiers(read, monkeypatch
 def test_an_engine_syntax_error_still_reaches_the_model(mounted_conn):
     governance.set_active_role(JUNIOR)
     out = run_sql("SELECT * FROM (ofac_addresses)")  # sqlglot accepts it, DuckDB does not
-    assert out.startswith("ERROR: governance:") and 'syntax error at or near ")"' in out
+    assert out.startswith('ERROR: Parser Error: syntax error at or near ")"')  # its own words
 
 
 def test_the_search_index_is_not_a_session_table(mounted_conn):

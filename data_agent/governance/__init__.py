@@ -13,8 +13,9 @@ Two-stage mapping keeps identity churn out of policy management:
   role                             →  policy   (row filter + column denylist)
 
     policies   the policy table, validation, role resolution, active principal
-    hardening  rules for EVERY principal (DML behind a CTE, host-reaching
-               functions, non-s3:// paths, blanks only the engine sees)
+    hardening  rules for EVERY principal (writes behind a CTE or EXPLAIN,
+               host-reaching functions, file paths that are computed or not
+               under s3://), decided on the engine's own reading
     rewrite    RLS/CLS rewrite for restricted principals, fail-closed
 
 Fail-closed: for restricted principals, SQL that cannot be parsed is
@@ -29,7 +30,7 @@ Tests that monkeypatch the policy table patch `governance.policies`, the
 module the functions read from; the names below are re-exports.
 """
 
-from .hardening import RAW_PATH_SCHEMES
+from .hardening import RAW_PATH_SCHEMES, EngineSyntaxError, set_statement_reader
 from .lakeformation import bind as bind_lf_policy
 from .policies import (
     DEFAULT_ROLE,
@@ -52,12 +53,14 @@ from .rewrite import (
     set_relation_lister,
     set_schema_prober,
     set_session_lister,
+    verify_expansion,
 )
 
 __all__ = [
     "DEFAULT_ROLE",
     "DENY_ALL_ROLE",
     "POLICIES",
+    "EngineSyntaxError",
     "RAW_PATH_SCHEMES",
     "active_policy",
     "active_role",
@@ -72,7 +75,9 @@ __all__ = [
     "set_relation_lister",
     "set_schema_prober",
     "set_session_lister",
+    "set_statement_reader",
     "source_allowed",
+    "verify_expansion",
     "visible_sources",
     "visible_tables",
 ]

@@ -39,7 +39,9 @@ governance.set_session_lister(lambda: engine.session_objects() - _FRAMEWORK_TABL
 # …and which durable relations exist, so no local name can reuse one.
 governance.set_relation_lister(lambda: engine.mounted_relations() | _FRAMEWORK_TABLES)
 # The engine's own parser has the last word on what a rewritten statement reads.
-governance.set_reference_parser(gate.references)
+governance.set_reference_parser(gate.references, gate.references_inside, gate.differs_only_by)
+# ...and on what any statement, of any role, runs and opens.
+governance.set_statement_reader(gate.statement_reads, gate.explained)
 # Per-statement evidence (bytes read, HTTP request count) comes from the
 # engine's own instrumentation; results.py takes the connection as an argument,
 # so the hooks are wired here like the prober above.
@@ -109,7 +111,7 @@ class Gate:
     def run(self, st: Statement) -> Iterator[dict]:
         err = gate.check(st.sql)
         if err is None:
-            misuse = results.reserved_name_misuse(gate.normalize(st.sql))
+            misuse = results.reserved_name_misuse(gate.explained(st.sql)[1])
             err = f"ERROR: {misuse}" if misuse else None
         if err:
             yield {"phase": "gate", "allowed": False, **_gate_sql(st.sql)}
@@ -157,6 +159,11 @@ class Govern:
     def run(self, st: Statement) -> Iterator[dict]:
         try:
             st.governed_sql = governance.apply_governance(st.sql)
+        except governance.EngineSyntaxError as e:
+            # the engine cannot parse the statement: its error, verbatim (invariant 5),
+            # reported and audited as every other engine error
+            yield {"phase": "execute", "error": str(e)}
+            raise Rejected(str(e), audit_stage="engine", outcome="error") from e
         except Exception as e:  # noqa: BLE001 — governance fails CLOSED: any error is a refusal
             # ValueError is the layer's own rejection; anything else (a sqlglot
             # ParseError from a hostile alias, T006) must still refuse and be
@@ -200,6 +207,13 @@ class Cost:
         except cost.CostRejected as e:
             yield {"phase": "cost", "rejected": True, "reason": str(e)}
             raise Rejected(str(e), audit_stage="cost") from e
+        calls = st.cost.pop("calls")  # for the check below, not for the audit line
+        if st.final_sql != st.governed_sql:
+            try:  # printed anew: the text that runs is read by the engine's parser once more
+                governance.verify_expansion(st.governed_sql, st.final_sql, calls)
+            except ValueError as e:
+                yield {"phase": "rewrite", "rejected": True, "reason": str(e)}
+                raise Rejected(str(e), audit_stage="governance") from e
         if st.cost["sources"]:
             yield {
                 "phase": "cost",

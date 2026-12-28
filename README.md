@@ -301,14 +301,14 @@ held by adversarial tests that run in CI:
 | a restricted role may reference only the tables its policy names, plus its own session tables (bare or `temp.`) and the statement's CTEs; any other qualified name is the real table | a mounted-but-unlisted table — another scenario's, the runtime's own `cw_logs`, or the engine's catalog views — read ungoverned |
 | statement shapes are an allowlist on the parsed root | `EXPLAIN ANALYZE` and other opaque commands passing through, or leaking denied-row cardinality in a plan |
 | a local name (CTE, temp table or view, alias) may not reuse the name of any durable relation a bare name can reach — every scenario's and every policy's tables, the engine's own catalog views — listed in the role's policy or not | `WITH cex_deposit_labels AS (…)` unguarding the real table, or taking an unlisted table's name out of the check above |
-| the engine's own parser must read exactly the relations the rewrite decided on, and no table function beyond `range`, `generate_series` and `unnest`; the two readings of the rewritten statement are compared, reference by reference | whatever the rewrite's parser cannot see: `LATERAL query_table('cw_logs')`, a zero-width character the engine takes for a blank |
+| the engine's own parser must read exactly the relations the rewrite decided on, and no table function beyond `range`, `generate_series` and `unnest`; the two readings of the rewritten statement are compared, reference by reference, and every table with a rule must sit inside its guard | whatever the rewrite's parser cannot see or prints differently: `LATERAL query_table('cw_logs')`, a zero-width character the engine takes for a blank, a guard that ends up inside a string literal |
 | no identity or no policy means the built-in `deny-all` floor | a missing claim becoming the admin role |
-| DML behind a CTE prefix is rejected for every role | `WITH x AS (SELECT 1) DELETE …` |
-| host-reaching functions and non-`s3://` paths are refused for every role | `read_text('/proc/self/environ')`, `FROM '/etc/passwd'`, `FROM LATERAL read_csv('/etc/passwd')` |
+| for every role, the engine's own parser must read one query or one `CREATE TEMP TABLE\|VIEW … AS`; the statement inside `EXPLAIN` meets the same rules, the cost gate included | `WITH x AS (SELECT 1) DELETE …`, `EXPLAIN ANALYZE DELETE …`, `EXPLAIN ANALYZE COPY … TO` |
+| for every role, a file the statement itself names is an `s3://` literal (`RAW_PATH_SCHEMES`), in a listed reader or as a quoted name; any other table function must be listed as one that opens no file of the statement's choosing, or be a scenario's own macro | `read_text('/proc/self/environ')`, `FROM '/etc/passwd'`, `read_csv(chr(47) \|\| …)`, `query_table('x.csv')`, `s3://…?s3_endpoint=…` |
 
 The first four rules apply to restricted roles; the unrestricted role's SQL is
-not rewritten. All of them are about rows and columns: catalog metadata is out
-of scope ([design notes](docs/design.md#why-the-governance-layer-is-a-sql-rewrite)).
+not rewritten. They are about rows and columns: catalog metadata is out of
+scope ([design notes](docs/design.md#why-the-governance-layer-is-a-sql-rewrite)).
 
 ### Lake Formation as the policy authority
 
@@ -902,7 +902,7 @@ All framework knobs are documented in `.env.example`.
 | `scripts/mcp_stdio_proxy.py` · `scripts/claude_code_mcp.sh` | Local stdio MCP server that proxies to the runtime with a self-refreshing token (register once in your coding agent); one-off project-scoped config with a 60-minute token |
 | `scripts/mcp_invoke.py` · `scripts/gateway_invoke.py` | The MCP surface as a coding agent sees it; the outbound Gateway and its 401 challenge |
 | `scripts/jwt_invoke.py` · `scripts/stream_smoke.py` · `scripts/ab_compare.py` | Headless invoke (JWT / SigV4) · in-process vs query-service comparison |
-| `tests/unit/` | 1071 unit tests — gate, governance, Lake Formation compile, Cedar rendering, cost, results, working-set handles, context, data map, wiki and card assets, table-card reconcile, governance matrix (334 cells), semantic layer and verified queries (incl. injection forms), feedback, statement stats, eval judges, audit, pipeline stages; no network |
+| `tests/unit/` | 1563 unit tests — gate, governance, Lake Formation compile, Cedar rendering, cost, results, working-set handles, context, data map, wiki and card assets, table-card reconcile, governance matrix (334 cells), semantic layer and verified queries (incl. injection forms), feedback, statement stats, eval judges, audit, pipeline stages; no network |
 | `docs/design.md` | Design notes: the layers and invariants, identity model, context-layer mechanisms, semantic layer and its assets, Lake Formation as the policy authority, outbound sources, evaluation method, decision table |
 | `docs/threat-model/` | Threat model (Threat Composer format + report) |
 

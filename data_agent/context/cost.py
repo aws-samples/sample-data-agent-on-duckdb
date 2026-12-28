@@ -30,6 +30,7 @@ import re
 import sqlglot
 from sqlglot import exp
 
+from data_agent.compute import gate
 from data_agent.storage.registry import PARTITIONED_SOURCES
 
 MAX_EXPANDED_PARTITIONS = int(os.environ.get("MAX_EXPANDED_PARTITIONS", "366"))
@@ -113,12 +114,22 @@ def check_budget(counters: dict) -> None:
 
 
 def apply(sql: str) -> tuple[str, dict]:
-    """Return (possibly rewritten sql, info). Raises CostRejected."""
-    info: dict = {"sources": [], "partition_filter": None, "expanded_paths": 0}
+    """Return (possibly rewritten sql, info). Raises CostRejected. The statement
+    inside an EXPLAIN is held to its own cost: EXPLAIN ANALYZE pays it in full."""
+    wrapper, statement = gate.explained(sql)
+    rewritten, info = _apply(statement)
+    return wrapper + rewritten, info
+
+
+def _apply(sql: str) -> tuple[str, dict]:
+    info: dict = {"sources": [], "partition_filter": None, "expanded_paths": 0, "calls": []}
     try:
         tree = sqlglot.parse_one(sql, read="duckdb")
     except Exception:  # noqa: BLE001 — DuckDB syntax sqlglot cannot model
         return _fallback(sql, info)
+    if isinstance(tree, exp.Command):  # opaque: it has no tables to look at
+        # SHOW <table> lists the columns and reads no row
+        return (sql, info) if tree.name.upper() == "SHOW" else _fallback(sql, info)
     local = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
     changed = False
     for tbl in list(tree.find_all(exp.Table)):
@@ -164,7 +175,9 @@ def apply(sql: str) -> tuple[str, dict]:
                 "use a catalog leg (s3t/glue/dl) which prunes by metadata, or run the "
                 "question on a warehouse-scale engine (Amazon Athena / Amazon Redshift)."
             )
-        tbl.replace(_expanded_table(tbl, spec, parts))
+        paths = tuple(spec["layout"].format(base=spec["base"].rstrip("/"), part=p) for p in parts)
+        tbl.replace(_expanded_table(tbl, spec, paths))
+        info["calls"].append((spec["reader"], paths))
         info["expanded_paths"] += len(parts)
         changed = True
     if UPGRADE_ADVICE_PATHS and info["expanded_paths"] > UPGRADE_ADVICE_PATHS:
@@ -396,18 +409,19 @@ def _range(lo: str, hi: str, granularity: str) -> list[str] | None:
 
 
 # --------------------------------------------------------------- rewrite
-def _expanded_table(tbl: exp.Table, spec: dict, parts: list[str]) -> exp.Table:
-    alias = tbl.alias or tbl.name or "src"
-    paths = ", ".join(
-        "'" + spec["layout"].format(base=spec["base"].rstrip("/"), part=p) + "'" for p in parts
-    )
-    call = f"{spec['reader']}([{paths}]{', ' + spec['args'] if spec.get('args') else ''})"
-    new = sqlglot.parse_one(f"SELECT * FROM {call} AS {alias}", read="duckdb").find(  # nosec B608 - framework-built path list
+def _expanded_table(tbl: exp.Table, spec: dict, paths: tuple[str, ...]) -> exp.Table:
+    listed = ", ".join(f"'{p}'" for p in paths)
+    call = f"{spec['reader']}([{listed}]{', ' + spec['args'] if spec.get('args') else ''})"
+    new = sqlglot.parse_one(f"SELECT * FROM {call} AS _t", read="duckdb").find(  # nosec B608 - framework-built path list
         exp.Table
     )
-    pivots = tbl.args.get("pivots")
-    if pivots:
-        new.set("pivots", pivots)
+    # what the statement hangs on the table moves over as nodes, never parsed as SQL:
+    # its alias (column names included), sampling, PIVOT, and the joins of a
+    # FROM-first or parenthesised join
+    for key in ("alias", "sample", "pivots", "joins", "laterals"):
+        new.set(key, tbl.args.get(key))
+    if not tbl.alias:
+        new.set("alias", exp.TableAlias(this=exp.to_identifier(tbl.name or "src")))
     return new
 
 

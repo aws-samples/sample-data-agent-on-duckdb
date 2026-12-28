@@ -59,7 +59,10 @@ is asked.
    `duckdb.extract_statements`; leading SQL comments are stripped before
    keyword classification), no persistent writes, no ATTACH of foreign
    databases, no COPY TO. The single-statement rule is load-bearing, not
-   tidiness: the allowlist matches the leading keyword only.
+   tidiness: the allowlist matches the leading keyword only. The engine's
+   parser must also read the text as one query or one
+   `CREATE TEMP TABLE|VIEW … AS`, alone or inside `EXPLAIN`, whatever word it
+   starts with.
 2. **In-memory database**, dies with the session. No local state to leak.
    Framework-materialized result tables (`_r_<n>`) are session temp tables
    under the same rule — they are never written anywhere.
@@ -80,7 +83,10 @@ is asked.
    identity-aware rewrite (RLS injection, schema-aware CLS, raw-path
    allowlisting) after the read-only gate and before execution; restricted
    principals fail closed on unparseable SQL. The engine never sees
-   ungoverned SQL for a restricted principal.
+   ungoverned SQL for a restricted principal. For every principal, the
+   unrestricted role included, a statement names each file it opens as a
+   string literal under an allowed scheme; the only other files are those
+   behind the mounted views, catalogs and scenario macros.
 7. **Governance is total, not just correct.** A statement shape the parser
    cannot model is rejected; a local name may not reuse the name of ANY
    durable relation a bare name can reach — governed, unlisted or internal — so a
@@ -90,7 +96,8 @@ is asked.
    `temp.`) and the statement's own CTEs. Any other qualified name is a
    catalog lookup and never local. The result is checked against the engine:
    DuckDB's own parse of the rewritten statement must list exactly the
-   relations the rewrite decided on, or the statement is refused. This is
+   relations the rewrite decided on, each table with a row or column rule
+   inside its guard, or the statement is refused. This is
    about rows and columns, not catalog metadata (see the coverage rules
    below). The unrestricted role's SQL is not rewritten; only the universal
    hardening applies to it.
@@ -213,9 +220,11 @@ is authorization only: `policies.py` (the policy table, its validation,
 
 Details that matter for correctness (each is regression-tested):
 
-- **Fail-closed everywhere**: unparseable SQL is rejected for restricted
-  principals; a failed schema probe keeps the full column denylist; an
-  unknown role within a known tenant resolves to that tenant's **most
+- **Fail-closed everywhere**: text that passes the gate and that the engine
+  cannot parse stops for every role, with the engine's own message; SQL that
+  only sqlglot cannot parse is rejected for restricted principals; a failed
+  schema probe keeps the full column denylist; an unknown role within a known
+  tenant resolves to that tenant's **most
   restricted** policy (content-derived ranking, independent of declaration
   order).
 - **Raw table functions are allowlisted by AST shape**, not denylisted by
@@ -299,15 +308,24 @@ forms are the regression surface for any new governed table.
   statement reads, and refuses it unless the relations are exactly those the
   rewrite decided on and the only table functions are `range`,
   `generate_series` and `unnest`. References are counted, so a second,
-  unguarded read of a table cannot hide behind a guarded one. Two costs, both
-  failing closed. A few valid statements are refused because one of the
-  parsers repeats or drops a subquery — the operand of a multi-branch `CASE`,
-  a named window used twice, `BETWEEN SYMMETRIC`, a few function arguments —
-  and the message says to move the subquery into a CTE. And a syntax error
-  only DuckDB sees is reported by the governance stage, with DuckDB's message
-  in it. After a sqlglot or DuckDB upgrade, run the unit suite before anything
-  else; `requirements.txt` does not pin sqlglot, so pin the version you tested
-  in a build you deploy.
+  unguarded read of a table cannot hide behind a guarded one. The cost, failing
+  closed: a few valid statements are refused because one of the parsers repeats
+  or drops a subquery — the operand of a multi-branch `CASE`, a named window used
+  twice, a few function arguments — and the message says to move the subquery
+  into a CTE.
+- **The text that runs is the text that was checked.** The rewrite and the cost
+  gate print sqlglot's tree, and DuckDB reads the print. If the two disagree
+  about one escape in a string literal, the literal ends somewhere else and
+  data is read as SQL. So for restricted roles every table with a row or column
+  rule must be, in the engine's own tree, the `FROM` of exactly its guard, node
+  for node (`gate.references_inside`), and a statement the cost gate prints anew
+  must equal the governed one except for the expanded paths
+  (`gate.differs_only_by`). For every role the rules on files below are applied
+  once more to a text the cost gate printed. No version
+  of sqlglot is assumed, but a new one can change what is accepted: after a
+  sqlglot or DuckDB upgrade, run the unit suite before anything else;
+  `requirements.txt` does not pin sqlglot, so pin the version you tested in a
+  build you deploy.
 - **Out of scope: catalog metadata.** The rules above protect rows and
   columns. Every role with a policy may run `SHOW TABLES` (names) and `SHOW ALL
   TABLES` (names and columns), unlisted tables included, and scalar catalog macros
@@ -341,9 +359,43 @@ forms are the regression surface for any new governed table.
   therefore rejects DML and non-temp CREATE roots even behind a CTE prefix,
   denies the host-reaching functions regardless of policy, checks table
   functions and paths in both node kinds, requires every file path to carry an
-  allowed scheme (`RAW_PATH_SCHEMES`, default `s3://`, case-insensitive), and
-  refuses those three characters anywhere in a statement, text literals
-  included.
+  allowed scheme (`RAW_PATH_SCHEMES`, default `s3://`), and refuses those three
+  characters, and U+0000, anywhere in a statement, text literals included.
+- **What a statement runs and opens is decided on the engine's reading, for
+  every role.** The hardening above looks for forms; behind it stands a rule
+  about what is left (`gate.statement_reads`, `governance/hardening.py`):
+  - The engine reads the text as one query or one
+    `CREATE TEMP TABLE|VIEW <name> AS <query>`. Text it cannot parse stops here
+    with its own message, before a later step prints or wraps it.
+  - The statement inside `EXPLAIN [ANALYZE]` or `EXPLAIN (ANALYZE, FORMAT …)`
+    meets every check it would meet alone: gate, hardening, reserved names, cost
+    gate. `EXPLAIN ANALYZE` runs what it explains. Restricted roles get no plan.
+  - A table function runs only if it is listed: one that opens no file of the
+    statement's choosing (`NO_FILE_FUNCTIONS`), with any argument; a file reader
+    (`FILE_READERS`) with its paths as string literals, one or a list; a
+    scenario's own table macro. A function that a later release or an extension
+    adds is refused until it is listed. `iceberg_scan` and its relatives are not, because they open whatever
+    files the table's metadata names: read Iceberg through a catalog leg.
+    `query()` and `query_table()` are not, because they take a statement or a
+    table name as text.
+  - A relation name that DuckDB would look up as a file (`FROM x.csv`) is a path
+    too. So is any quoted name with a dot, a slash or a glob character in it, even
+    when a CTE or a temp table has that name.
+  - A path starts with an allowed scheme exactly as written (DuckDB reads
+    `S3://` as a local path) and has no `..` segment. An S3 path is a plain bucket
+    and key, without request options such as `?s3_endpoint=`.
+  - A CSV reader may not store rejected rows, because that creates tables.
+  - `EXPLAIN` and `CREATE TEMP` take plain ASCII blanks only and no invisible
+    characters, also inside a value (`chr(12288)` writes a wide blank): DuckDB
+    replaces other blanks before its lexer runs, depending on the text in front
+    of them, so the inner statement could not be judged on its own.
+
+  A scenario macro builds its own path, so its arguments are cleaned in the
+  macro: `cloudtrail_raw(day, region)` casts the day to a date and keeps only
+  the characters of a region name. These rules stand in front of the engine.
+  DuckDB's own switch (`enable_external_access=false` with
+  `allowed_directories`) is not set; it would be a second lock, and needs a test
+  with the catalog legs first.
 
 ### Lake Formation as the policy authority
 
@@ -613,8 +665,10 @@ what"), engine-neutral like the first.
   partition column in scope is rejected with an actionable message. Temp
   tables, `_r_<n>` tables and catalog-leg tables are exempt — the catalog
   prunes by metadata — and a schema-qualified view (`main.<view>`) is not
-  recognised, so neither this gate nor the expansion below applies to it. Rationale: `EXPLAIN` estimates are not a trustworthy
-  refusal basis on cloud engines; the predicate is the cost control.
+  recognised, so neither this gate nor the expansion below applies to it. The
+  statement inside an `EXPLAIN` is held to its own cost, because
+  `EXPLAIN ANALYZE` pays it in full. Rationale: `EXPLAIN` estimates are not a
+  trustworthy refusal basis on cloud engines; the predicate is the cost control.
 - **Path expansion**: `WHERE date BETWEEN a AND b` / `= a` / `IN (…)` /
   `>= a AND <= b` on a raw view is rewritten to
   `read_parquet([<explicit per-partition paths>], hive_partitioning=true)`,
@@ -629,9 +683,10 @@ what"), engine-neutral like the first.
 - The rewrite composes with governance: an investigator's RLS lower bound
   and the caller's own `date <=` upper bound become explicit paths inside the
   guard subquery.
-- Two model habits the rewrite handles rather than fights: an uppercase
-  scheme (`'S3://…'`, the check is case-insensitive) and a bare prefix
-  replacement scan (`FROM 's3://…/eth/traces/'`, recognised as the source).
+- Two model habits: an uppercase scheme (`'S3://…'`) is refused with the
+  allowed schemes in the message, because the engine has no such scheme; a bare
+  prefix replacement scan (`FROM 's3://…/eth/traces/'`) is recognised as the
+  source.
   The prompt's query rules say "reference raw data by view name".
 - Trace: a separate `cost` phase (emitted only when a partitioned source is
   touched) carries `sources`, `partition_filter`, `expanded_paths` and the
@@ -690,7 +745,7 @@ and are mirrored in `.env.example`.
 | `MIN_MESSAGES_FOR_STUB` | 6 | never stub below this history length |
 | `MAX_CONTEXT_MESSAGES` | 150 | message-count floor (Strands sliding window), secondary to the token lever |
 | `MAX_EXPANDED_PARTITIONS` | 366 | upper bound of explicit paths the cost rewrite will expand a range into |
-| `RAW_PATH_SCHEMES` | `s3://` | file-path schemes any principal may reference (table functions and replacement scans); case-insensitive |
+| `RAW_PATH_SCHEMES` | `s3://` | file-path schemes accepted from every role that may name files (table functions and replacement scans); matched as written, because DuckDB reads `S3://` as a local path |
 | `DATAMAP_PROBE_PARTITION` | 2025-02-21 | partition used to DESCRIBE raw sources for the L1 index without a whole-prefix LIST |
 | `DATAMAP_DESCRIBE_BUDGET_S` | 20 | time budget for gathering column names at first search |
 | `AUDIT_LOG` / `AUDIT_METRIC_NAMESPACE` | 1 / `DataAgentOnDuckDB` | EMF audit lines on stdout → CloudWatch metrics |
@@ -1163,7 +1218,7 @@ characters, truncation flagged): at the earlier 400-character cut, the eval's
   deployment ([eval-results-2026-10-29.md](eval-results-2026-10-29.md); the
   earlier 50/52 run with per-case traces is [eval-results.md](eval-results.md)).
   Lake Formation idempotence 20/20 with a negative control. Governance
-  coverage matrix 334/334; 1071 unit tests, no network.
+  coverage matrix 334/334; 1563 unit tests, no network.
 
 ## DuckLake catalog forms
 

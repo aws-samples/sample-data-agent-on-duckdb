@@ -51,9 +51,9 @@ _REF_RE = re.compile(r"\b_r_\d+\b", re.IGNORECASE)
 # Ways to *define* (not read) a reserved name: CTAS/view target, CTE name,
 # table/derived-table alias. Reading `FROM _r_7` is the whole point and stays.
 _RESERVED_DEF_RE = re.compile(
-    r"(?:\btemp(?:orary)?\s+(?:table|view)\s+(?:if\s+not\s+exists\s+)?_r_\d+\b)"
-    r"|(?:(?:\bwith|,)\s*(?:recursive\s+)?_r_\d+\s*(?:\([^)]*\))?\s+as\s*\()"
-    r"|(?:\bas\s+_r_\d+\b)",
+    r"(?:\btemp(?:orary)?\s+(?:table|view)\s+(?:if\s+not\s+exists\s+)?\"?_r_\d+\b)"
+    r"|(?:(?:\bwith|,)\s*(?:recursive\s+)?\"?_r_\d+\"?\s*(?:\([^)]*\))?\s+as\s*\()"
+    r"|(?:\bas\s+\"?_r_\d+\b)",
     re.IGNORECASE,
 )
 
@@ -88,6 +88,8 @@ def reserved_name_misuse(sql: str) -> str | None:
     try:
         tree = sqlglot.parse_one(sql, read="duckdb")
     except Exception:  # noqa: BLE001 — unparseable: fall back to the textual scan
+        tree = None
+    if tree is None or isinstance(tree, exp.Command):  # opaque: no names to look at either
         return _RESERVED_MSG if _RESERVED_DEF_RE.search(sql) else None
     return _RESERVED_MSG if any(_RESERVED_NAME_RE.match(n) for n in _defined_names(tree)) else None
 

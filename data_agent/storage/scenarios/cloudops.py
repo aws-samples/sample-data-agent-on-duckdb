@@ -107,14 +107,17 @@ def build_sources(prefix: str = OPS_PREFIX, cur_src: str = OPS_CUR_SRC) -> dict[
 
 
 def cloudtrail_macro(cloudtrail_src: str) -> tuple[str, ...]:
-    """`cloudtrail_raw(day, region)` — the native gz JSON of one region-day, in place."""
+    """`cloudtrail_raw(day, region)` - the native gz JSON of one region-day, in place.
+
+    The macro builds the path itself, so its arguments cannot be checked as a path:
+    `day` is cast to a date and `region` keeps the characters of a region name only."""
     if not cloudtrail_src:
         return ()
     base = cloudtrail_src.rstrip("/")
     return (
         "CREATE OR REPLACE MACRO cloudtrail_raw(day, region := 'us-west-2') AS TABLE "  # nosec B608 - operator env
         "SELECT unnest(Records) AS record "
-        f"FROM read_json('{base}/' || region || '/' || "
+        f"FROM read_json('{base}/' || regexp_replace(region, '[^a-z0-9-]', '', 'g') || '/' || "
         "strftime(CAST(day AS DATE), '%Y/%m/%d') || '/*.json.gz', "
         "columns={'Records': 'JSON[]'}, maximum_object_size=67108864)",
     )
@@ -172,8 +175,8 @@ def build_policies(account: str) -> dict:
                 },
             },
             # outbound: the warehouse close is FinOps business; the
-            # labels/sanctions API is not. Harmless while the redshift target
-            # is torn down (#18) — an absent target simply never lists.
+            # labels/sanctions API is not. Harmless where the redshift target
+            # is not deployed — an absent target simply never lists.
             "sources": ["redshift"],
         },
         "ops:secops": {
